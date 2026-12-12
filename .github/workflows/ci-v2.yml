@@ -12,11 +12,17 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Verify generated icons and dimensions
+      - name: Verify generated icons and PNG headers
         run: |
           python3 - << 'EOF'
-          import os
-          from PIL import Image
+          import os, struct
+
+          def read_png_info(path):
+              with open(path, "rb") as f:
+                  hdr = f.read(26)
+              assert hdr[:8] == b"\x89PNG\r\n\x1a\n", f"{path} is not a valid PNG"
+              w, h, bit_depth, color_type = struct.unpack(">IIBB", hdr[16:26])
+              return w, h, color_type
 
           required_tauri = [
               "src-tauri/icons/icon.png",
@@ -45,12 +51,28 @@ jobs:
           ]
           for p in required_tauri:
               assert os.path.isfile(p), f"Missing {p}"
-          img = Image.open("src-tauri/icons/icon.png")
-          assert img.size == (1024, 1024), f"Expected 1024x1024, got {img.size}"
+          w, h, ct = read_png_info("src-tauri/icons/icon.png")
+          assert (w, h) == (1024, 1024) and ct == 6, f"Expected 1024x1024 RGBA, got {w}x{h} ct={ct}"
           for name in required_ui:
               p = os.path.join("src/lib/assets/icons", name)
               assert os.path.isfile(p), f"Missing {p}"
-              im = Image.open(p)
-              assert im.mode == "RGBA", f"{p} must be RGBA"
+              iw, ih, ict = read_png_info(p)
+              assert ict == 6, f"{p} must be RGBA (color_type=6), got {ict}"
           print(f"Verified {len(required_tauri)} Tauri/Android assets and {len(required_ui)} Blender UI icons.")
           EOF
+
+  rust-core-and-cli:
+    name: Rust Core & CLI (Fmt, Clippy, 100x Stress Tests, Coverage)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy, llvm-tools-preview
+      - uses: taiki-e/install-action@cargo-llvm-cov
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+      - name: Run clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Run 100x concurrency tests and coverage
+        run: cargo llvm-cov --workspace --summary-only --fail-under-lines 90

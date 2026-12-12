@@ -1,0 +1,803 @@
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{json, Value};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+use tokio_tungstenite::accept_async;
+use tokio_tungstenite::tungstenite::Message;
+
+use tabloom_core::cdp::CdpClient;
+use tabloom_core::{
+    capabilities_for, detect_platform, evaluate_guardrails, validate_engine_for_platform,
+    ActionStep, AppSettings, BrowserFlags, EngineMode, GuardrailConfig, JobProfile, Language,
+    LogBuffer, LogLevel, ProxyPoolConfig, ProxyRotation, ProxySelector, ResourceBlockConfig,
+    SystemMetrics, TabloomEngine, TabloomError, TargetPlatform, TelemetryCollector, ThemeId,
+    ThrottleDecision, TimingConfig, WorkerStatus,
+};
+
+/// Spawn a lightweight local HTTP/1.1 server returning 200 OK for high-concurrency stress tests.
+async fn spawn_mock_http_server() -> (String, Arc<AtomicUsize>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let hits_clone = Arc::clone(&hits);
+
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let h = Arc::clone(&hits_clone);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf).await;
+                h.fetch_add(1, Ordering::Relaxed);
+                let resp = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK";
+                let _ = stream.write_all(resp).await;
+            });
+        }
+    });
+
+    (format!("http://{addr}/test"), hits)
+}
+
+#[derive(Clone, Copy)]
+enum MockCdpMode {
+    Normal { assert_found: bool },
+    ErrorOnNavigate,
+    MissingContextId,
+    MissingTargetId,
+    MissingSessionId,
+    CloseImmediately,
+    InvalidJson,
+}
+
+/// Spawn an in-process mock Chrome DevTools Protocol WebSocket server.
+async fn spawn_mock_cdp_server(mode: MockCdpMode) -> (String, Arc<AtomicUsize>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let contexts_created = Arc::new(AtomicUsize::new(0));
+    let ctx_clone = Arc::clone(&contexts_created);
+
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let counter = Arc::clone(&ctx_clone);
+            tokio::spawn(async move {
+                let Ok(mut ws) = accept_async(stream).await else {
+                    return;
+                };
+                if matches!(mode, MockCdpMode::CloseImmediately) {
+                    let _ = ws.close(None).await;
+                    return;
+                }
+                while let Some(Ok(msg)) = ws.next().await {
+                    let Message::Text(txt) = msg else {
+                        continue;
+                    };
+                    if matches!(mode, MockCdpMode::InvalidJson) {
+                        let _ = ws.send(Message::Text("not-json".into())).await;
+                        return;
+                    }
+                    let Ok(req) = serde_json::from_str::<Value>(&txt) else {
+                        continue;
+                    };
+                    let id = req["id"].as_u64().unwrap_or(0);
+                    let method = req["method"].as_str().unwrap_or("");
+
+                    // Send an unsolicited event first to verify client ignores non-matching frames
+                    let _ = ws
+                        .send(Message::Text(
+                            json!({ "method": "Page.loadEventFired", "params": {} })
+                                .to_string()
+                                .into(),
+                        ))
+                        .await;
+
+                    let reply = match method {
+                        "Target.createBrowserContext" => {
+                            let n = counter.fetch_add(1, Ordering::Relaxed);
+                            if matches!(mode, MockCdpMode::MissingContextId) {
+                                json!({ "id": id, "result": {} })
+                            } else {
+                                json!({ "id": id, "result": { "browserContextId": format!("ctx-{n}") } })
+                            }
+                        }
+                        "Target.createTarget" => {
+                            if matches!(mode, MockCdpMode::MissingTargetId) {
+                                json!({ "id": id, "result": {} })
+                            } else {
+                                json!({ "id": id, "result": { "targetId": "tgt-1" } })
+                            }
+                        }
+                        "Target.attachToTarget" => {
+                            if matches!(mode, MockCdpMode::MissingSessionId) {
+                                json!({ "id": id, "result": {} })
+                            } else {
+                                json!({ "id": id, "result": { "sessionId": "sess-1" } })
+                            }
+                        }
+                        "Page.navigate" => {
+                            if matches!(mode, MockCdpMode::ErrorOnNavigate) {
+                                json!({ "id": id, "error": { "code": -32000, "message": "nav failed" } })
+                            } else {
+                                json!({ "id": id, "result": { "frameId": "f1" } })
+                            }
+                        }
+                        "Runtime.evaluate" => {
+                            let found = match mode {
+                                MockCdpMode::Normal { assert_found } => assert_found,
+                                _ => true,
+                            };
+                            json!({ "id": id, "result": { "result": { "value": found } } })
+                        }
+                        _ => json!({ "id": id, "result": {} }),
+                    };
+                    let _ = ws.send(Message::Text(reply.to_string().into())).await;
+                }
+            });
+        }
+    });
+
+    (
+        format!("ws://{addr}/devtools/browser/mock"),
+        contexts_created,
+    )
+}
+
+#[test]
+fn test_config_defaults_and_legacy_mappings() {
+    assert_eq!(EngineMode::default(), EngineMode::PooledCdp);
+    assert_eq!(ThemeId::default(), ThemeId::DarkNavy);
+    assert_eq!(Language::default(), Language::En);
+    assert_eq!(ProxyRotation::default(), ProxyRotation::RoundRobin);
+
+    for (idx, expected) in [
+        (0, ThemeId::DarkNavy),
+        (1, ThemeId::LightBlue),
+        (2, ThemeId::DarkGreen),
+        (3, ThemeId::LightGreen),
+        (4, ThemeId::SoftPink),
+        (5, ThemeId::SoftLavender),
+        (99, ThemeId::DarkNavy),
+    ] {
+        assert_eq!(ThemeId::from_legacy_index(idx), expected);
+    }
+
+    for (idx, expected) in [
+        (0, Language::En),
+        (1, Language::Ja),
+        (2, Language::Ko),
+        (3, Language::Zh),
+        (4, Language::Fil),
+        (-1, Language::En),
+    ] {
+        assert_eq!(Language::from_legacy_index(idx), expected);
+    }
+}
+
+#[test]
+fn test_resource_blocking_and_browser_flags() {
+    let rb = ResourceBlockConfig {
+        block_images: true,
+        block_media: true,
+        block_fonts: true,
+        block_stylesheets: true,
+        block_trackers: true,
+        custom_patterns: vec!["  *.ads.example/*  ".to_string(), "   ".to_string()],
+    };
+    let patterns = rb.to_cdp_patterns();
+    assert!(patterns.contains(&"*.png".to_string()));
+    assert!(patterns.contains(&"*.mp4".to_string()));
+    assert!(patterns.contains(&"*.woff2".to_string()));
+    assert!(patterns.contains(&"*.css".to_string()));
+    assert!(patterns.contains(&"*google-analytics.com*".to_string()));
+    assert!(patterns.contains(&"*.ads.example/*".to_string()));
+
+    let flags = BrowserFlags {
+        headless: true,
+        disable_gpu: true,
+        incognito: true,
+        disable_extensions: true,
+        start_maximized: true,
+        disable_notifications: true,
+        disable_web_security: true,
+        no_sandbox: true,
+        disable_dev_shm: true,
+        extra_args: vec![" --window-size=1280,720 ".to_string(), "".to_string()],
+    };
+    let cli = flags.to_cli_args();
+    assert_eq!(cli.len(), 10);
+    assert!(cli.contains(&"--headless=new".to_string()));
+    assert!(cli.contains(&"--window-size=1280,720".to_string()));
+}
+
+#[test]
+fn test_timing_jitter_and_profile_validation() {
+    let t0 = TimingConfig {
+        interval_ms: 500,
+        jitter_ms: 0,
+        timeout_ms: 5000,
+    };
+    assert_eq!(t0.effective_delay_ms(1, 2), 500);
+
+    let tj = TimingConfig {
+        interval_ms: 1000,
+        jitter_ms: 250,
+        timeout_ms: 5000,
+    };
+    for wid in 0..20 {
+        let d = tj.effective_delay_ms(wid, 3);
+        assert!((750..=1250).contains(&d));
+    }
+
+    let mut p = JobProfile {
+        urls: vec!["https://a.com".into(), "https://b.com".into()],
+        ..Default::default()
+    };
+    assert_eq!(p.url_for(0, 0), "https://a.com");
+    assert_eq!(p.url_for(0, 1), "https://b.com");
+    assert_eq!(p.user_agent_for(0), None);
+    p.user_agents = vec!["   ".into(), "TabloomBot/2.0".into()];
+    assert_eq!(p.user_agent_for(0), None);
+    assert_eq!(p.user_agent_for(1), Some("TabloomBot/2.0"));
+    assert!(p.validate().is_ok());
+
+    // Error paths
+    p.urls.clear();
+    assert!(matches!(p.validate(), Err(TabloomError::InvalidConfig(_))));
+
+    p.urls = vec!["not a url".into()];
+    assert!(matches!(p.validate(), Err(TabloomError::InvalidUrl(_, _))));
+
+    p.urls = vec!["ftp://example.com".into()];
+    assert!(matches!(p.validate(), Err(TabloomError::InvalidUrl(_, _))));
+
+    p.urls = vec!["https://example.com".into()];
+    p.concurrency = 0;
+    assert!(matches!(p.validate(), Err(TabloomError::InvalidConfig(_))));
+    p.concurrency = 10_001;
+    assert!(matches!(p.validate(), Err(TabloomError::InvalidConfig(_))));
+    p.concurrency = 5;
+
+    p.timing.timeout_ms = 0;
+    assert!(matches!(p.validate(), Err(TabloomError::InvalidConfig(_))));
+    p.timing.timeout_ms = 5000;
+
+    p.engine_mode = EngineMode::PooledCdp;
+    p.cdp_endpoint = Some("bad ws".into());
+    assert!(matches!(p.validate(), Err(TabloomError::InvalidUrl(_, _))));
+    p.cdp_endpoint = Some("http://127.0.0.1:9222".into());
+    assert!(matches!(p.validate(), Err(TabloomError::InvalidUrl(_, _))));
+    p.cdp_endpoint = Some("ws://127.0.0.1:9222".into());
+    assert!(p.validate().is_ok());
+}
+
+#[test]
+fn test_settings_json_roundtrip_and_v1_migration() {
+    let settings = AppSettings::default();
+    let json = settings.to_json().unwrap();
+    let restored = AppSettings::from_json(&json).unwrap();
+    assert_eq!(settings, restored);
+
+    assert!(matches!(
+        AppSettings::from_json("{invalid"),
+        Err(TabloomError::Serialization(_))
+    ));
+
+    let empty_profiles = json!({
+        "theme": "dark_navy",
+        "language": "en",
+        "font_size": 12,
+        "autostart": false,
+        "lock_window_size": false,
+        "guardrails": { "auto_throttle": true, "max_ram_percent": 80.0, "max_cpu_percent": 90.0 },
+        "active_profile_id": "x",
+        "profiles": []
+    });
+    assert!(matches!(
+        AppSettings::from_json(&empty_profiles.to_string()),
+        Err(TabloomError::InvalidConfig(_))
+    ));
+
+    // Legacy v1 migration with values
+    let v1_json = json!({
+        "url": "https://voxdroid.dev",
+        "iterations": "50",
+        "interval": 2,
+        "instances": 10,
+        "theme": 4,
+        "language": 4,
+        "font_size": 14,
+        "headless": "true",
+        "disable_gpu": true,
+        "incognito": true,
+        "user_agent": "CustomUA/1.0",
+        "use_proxy": true,
+        "proxy_address": "127.0.0.1:8080",
+        "autostart": true,
+        "lock_window_size": false
+    });
+    let migrated = AppSettings::from_legacy_v1_json(&v1_json.to_string()).unwrap();
+    assert_eq!(migrated.theme, ThemeId::SoftPink);
+    assert_eq!(migrated.language, Language::Fil);
+    assert_eq!(migrated.font_size, 14);
+    assert_eq!(migrated.profiles[0].concurrency, 10);
+    assert_eq!(migrated.profiles[0].timing.interval_ms, 2000);
+    assert!(migrated.profiles[0].proxy_pool.enabled);
+    assert_eq!(migrated.profiles[0].user_agents, vec!["CustomUA/1.0"]);
+
+    // Legacy v1 empty UA & proxy
+    let v1_min = json!({ "url": "https://example.com" });
+    let migrated_min = AppSettings::from_legacy_v1_json(&v1_min.to_string()).unwrap();
+    assert!(!migrated_min.profiles[0].proxy_pool.enabled);
+    assert!(migrated_min.profiles[0].user_agents.is_empty());
+
+    // Legacy errors
+    assert!(matches!(
+        AppSettings::from_legacy_v1_json("not-json"),
+        Err(TabloomError::Serialization(_))
+    ));
+    assert!(matches!(
+        AppSettings::from_legacy_v1_json("[1,2,3]"),
+        Err(TabloomError::InvalidConfig(_))
+    ));
+}
+
+#[test]
+fn test_platform_capabilities_all_targets() {
+    let detected = detect_platform();
+    assert!(!detected.as_str().is_empty());
+
+    for plat in [
+        TargetPlatform::Windows,
+        TargetPlatform::MacOs,
+        TargetPlatform::Linux,
+        TargetPlatform::Android,
+    ] {
+        let caps = capabilities_for(plat);
+        assert_eq!(caps.platform, plat);
+        assert!(caps.supports_http_turbo);
+        assert!(!caps.platform_highlights.is_empty());
+        assert!(validate_engine_for_platform(plat, EngineMode::HttpTurbo, false).is_ok());
+    }
+
+    assert!(
+        validate_engine_for_platform(TargetPlatform::Linux, EngineMode::PooledCdp, false).is_ok()
+    );
+    assert!(validate_engine_for_platform(
+        TargetPlatform::Windows,
+        EngineMode::DedicatedWindow,
+        false
+    )
+    .is_ok());
+    assert!(
+        validate_engine_for_platform(TargetPlatform::Android, EngineMode::PooledCdp, true).is_ok()
+    );
+    assert!(validate_engine_for_platform(
+        TargetPlatform::Android,
+        EngineMode::DedicatedWindow,
+        true
+    )
+    .is_ok());
+    assert!(matches!(
+        validate_engine_for_platform(TargetPlatform::Android, EngineMode::PooledCdp, false),
+        Err(TabloomError::UnsupportedPlatformFeature { .. })
+    ));
+    assert!(matches!(
+        validate_engine_for_platform(TargetPlatform::Android, EngineMode::DedicatedWindow, false),
+        Err(TabloomError::UnsupportedPlatformFeature { .. })
+    ));
+}
+
+#[test]
+fn test_proxy_selector_modes_and_errors() {
+    let disabled = ProxyPoolConfig::default();
+    assert!(ProxySelector::from_config(&disabled).unwrap().is_none());
+
+    let cfg = ProxyPoolConfig {
+        enabled: true,
+        rotation: ProxyRotation::RoundRobin,
+        proxies: vec![
+            "127.0.0.1:8080".into(),
+            "socks5://127.0.0.1:1080".into(),
+            "   ".into(),
+        ],
+    };
+    let sel = ProxySelector::from_config(&cfg).unwrap().unwrap();
+    assert_eq!(sel.len(), 2);
+    assert!(!sel.is_empty());
+    assert_eq!(sel.select(0, 0), "http://127.0.0.1:8080");
+    assert_eq!(sel.select(0, 1), "socks5://127.0.0.1:1080");
+
+    let sticky = ProxySelector::from_config(&ProxyPoolConfig {
+        enabled: true,
+        rotation: ProxyRotation::StickyPerWorker,
+        proxies: vec!["http://p1:80".into(), "https://p2:443".into()],
+    })
+    .unwrap()
+    .unwrap();
+    assert_eq!(sticky.select(1, 0), "https://p2:443");
+    assert_eq!(sticky.select(1, 5), "https://p2:443");
+
+    let random = ProxySelector::from_config(&ProxyPoolConfig {
+        enabled: true,
+        rotation: ProxyRotation::Random,
+        proxies: vec!["http://p1:80".into(), "socks5h://p2:1080".into()],
+    })
+    .unwrap()
+    .unwrap();
+    let chosen = random.select(3, 7);
+    assert!(chosen == "http://p1:80" || chosen == "socks5h://p2:1080");
+
+    // Error cases
+    assert!(matches!(
+        ProxySelector::from_config(&ProxyPoolConfig {
+            enabled: true,
+            rotation: ProxyRotation::RoundRobin,
+            proxies: vec!["   ".into()],
+        }),
+        Err(TabloomError::InvalidConfig(_))
+    ));
+    assert!(matches!(
+        ProxySelector::from_config(&ProxyPoolConfig {
+            enabled: true,
+            rotation: ProxyRotation::RoundRobin,
+            proxies: vec!["ftp://bad:21".into()],
+        }),
+        Err(TabloomError::InvalidProxy(_, _))
+    ));
+    assert!(matches!(
+        ProxySelector::from_config(&ProxyPoolConfig {
+            enabled: true,
+            rotation: ProxyRotation::RoundRobin,
+            proxies: vec!["http://:bad".into()],
+        }),
+        Err(TabloomError::InvalidProxy(_, _))
+    ));
+    assert!(matches!(
+        ProxySelector::from_config(&ProxyPoolConfig {
+            enabled: true,
+            rotation: ProxyRotation::RoundRobin,
+            proxies: vec!["socks5:///nohost".into()],
+        }),
+        Err(TabloomError::InvalidProxy(_, _))
+    ));
+}
+
+#[test]
+fn test_logger_ring_buffer_and_filtering() {
+    let buf = LogBuffer::new(3);
+    assert!(buf.is_empty());
+    buf.push(LogLevel::Debug, None, "boot");
+    buf.push(LogLevel::Info, Some(1), "Worker 1 started");
+    buf.push(LogLevel::Warn, Some(2), "Slow response");
+    buf.push(LogLevel::Error, Some(1), "Timeout occurred");
+    assert_eq!(buf.len(), 3); // evicted "boot"
+
+    let errs = buf.query(Some(LogLevel::Error), None, None);
+    assert_eq!(errs.len(), 1);
+    assert_eq!(buf.query(None, Some(1), None).len(), 2);
+    assert_eq!(buf.query(None, None, Some("slow")).len(), 1);
+
+    let exported = buf.export_text();
+    assert!(exported.contains("[W1] Worker 1 started"));
+    assert!(exported.contains("[W2] Slow response"));
+
+    buf.clear();
+    assert!(buf.is_empty());
+}
+
+#[test]
+fn test_telemetry_and_guardrails() {
+    let mut collector = TelemetryCollector::default();
+    let sample = collector.sample();
+    assert!(sample.ram_percent >= 0.0);
+    assert!(sample.disk_percent >= 0.0);
+
+    let g_off = GuardrailConfig {
+        auto_throttle: false,
+        max_ram_percent: 10.0,
+        max_cpu_percent: 10.0,
+    };
+    let high_ram = SystemMetrics {
+        cpu_percent: 40.0,
+        ram_used_mb: 9000,
+        ram_total_mb: 10000,
+        ram_percent: 90.0,
+        disk_used_gb: 50.0,
+        disk_total_gb: 100.0,
+        disk_percent: 50.0,
+    };
+    assert_eq!(
+        evaluate_guardrails(&high_ram, &g_off),
+        ThrottleDecision::Allow
+    );
+
+    let g_on = GuardrailConfig::default();
+    assert_eq!(
+        evaluate_guardrails(&high_ram, &g_on),
+        ThrottleDecision::ThrottleRam
+    );
+
+    let high_cpu = SystemMetrics {
+        ram_percent: 40.0,
+        cpu_percent: 95.0,
+        ..high_ram
+    };
+    assert_eq!(
+        evaluate_guardrails(&high_cpu, &g_on),
+        ThrottleDecision::ThrottleCpu
+    );
+
+    let normal = SystemMetrics {
+        ram_percent: 40.0,
+        cpu_percent: 30.0,
+        ..high_ram
+    };
+    assert_eq!(evaluate_guardrails(&normal, &g_on), ThrottleDecision::Allow);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_150_concurrent_http_turbo_workers_stress() {
+    let (url, hits) = spawn_mock_http_server().await;
+    let engine = TabloomEngine::new(500);
+
+    let profile = JobProfile {
+        urls: vec![url],
+        iterations: 2,
+        concurrency: 150,
+        engine_mode: EngineMode::HttpTurbo,
+        timing: TimingConfig {
+            interval_ms: 0,
+            jitter_ms: 0,
+            timeout_ms: 5_000,
+        },
+        user_agents: vec!["TabloomStress/2.0".into()],
+        ..JobProfile::default()
+    };
+
+    engine.start(profile).unwrap();
+    engine.wait_for_completion().await;
+
+    let snap = engine.snapshot();
+    assert!(!snap.running);
+    assert_eq!(snap.total_workers, 150);
+    assert_eq!(snap.completed_cycles, 300);
+    assert_eq!(snap.total_errors, 0);
+    assert_eq!(hits.load(Ordering::Relaxed), 300);
+    assert!(snap
+        .workers
+        .iter()
+        .all(|w| w.status == WorkerStatus::Completed));
+    assert!(snap.workers.iter().all(|w| w.last_status_code == Some(200)));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_100_concurrent_pooled_cdp_workers_and_recipes() {
+    let (ws_url, ctx_count) =
+        spawn_mock_cdp_server(MockCdpMode::Normal { assert_found: true }).await;
+    let engine = TabloomEngine::new(500);
+
+    let profile = JobProfile {
+        urls: vec!["https://example.com".into()],
+        iterations: 1,
+        concurrency: 100,
+        engine_mode: EngineMode::PooledCdp,
+        cdp_endpoint: Some(ws_url),
+        timing: TimingConfig {
+            interval_ms: 0,
+            jitter_ms: 0,
+            timeout_ms: 5_000,
+        },
+        user_agents: vec!["TabloomCDP/2.0".into()],
+        proxy_pool: ProxyPoolConfig {
+            enabled: true,
+            rotation: ProxyRotation::RoundRobin,
+            proxies: vec!["http://127.0.0.1:8080".into()],
+        },
+        recipe: vec![
+            ActionStep::WaitMs { ms: 1 },
+            ActionStep::ScrollY { pixels: 200 },
+            ActionStep::ClickSelector {
+                selector: "#go".into(),
+            },
+            ActionStep::AssertText {
+                text: "Hello".into(),
+            },
+        ],
+        ..JobProfile::default()
+    };
+
+    engine.start(profile).unwrap();
+    engine.wait_for_completion().await;
+
+    let snap = engine.snapshot();
+    assert_eq!(snap.total_workers, 100);
+    assert_eq!(snap.completed_cycles, 100);
+    assert_eq!(snap.total_errors, 0);
+    assert_eq!(ctx_count.load(Ordering::Relaxed), 100);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_break_tests_pause_resume_emergency_stop_and_errors() {
+    let (url, _) = spawn_mock_http_server().await;
+    let engine = TabloomEngine::new(100);
+
+    // Operations before start fail cleanly
+    assert_eq!(engine.pause(), Err(TabloomError::NotRunning));
+    assert_eq!(engine.resume(), Err(TabloomError::NotRunning));
+    assert_eq!(engine.stop().await, Err(TabloomError::NotRunning));
+
+    // Missing CDP endpoint error
+    let bad_cdp = JobProfile {
+        engine_mode: EngineMode::PooledCdp,
+        cdp_endpoint: None,
+        ..Default::default()
+    };
+    assert!(matches!(
+        engine.start(bad_cdp),
+        Err(TabloomError::InvalidConfig(_))
+    ));
+
+    // Launch 120 infinite workers, double-start fails, pause, resume, then emergency stop
+    let infinite = JobProfile {
+        urls: vec![url],
+        iterations: 0,
+        concurrency: 120,
+        engine_mode: EngineMode::HttpTurbo,
+        timing: TimingConfig {
+            interval_ms: 80,
+            jitter_ms: 0,
+            timeout_ms: 5_000,
+        },
+        ..JobProfile::default()
+    };
+    engine.start(infinite.clone()).unwrap();
+    assert!(engine.is_running());
+    assert_eq!(engine.start(infinite), Err(TabloomError::AlreadyRunning));
+
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    engine.pause().unwrap();
+    assert!(engine.snapshot().paused);
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    engine.resume().unwrap();
+    assert!(!engine.snapshot().paused);
+
+    engine.stop().await.unwrap();
+    assert!(!engine.is_running());
+    assert!(engine.logs().len() >= 3);
+
+    // Network error path (unreachable port) + HTTP proxy error path
+    let fail_prof = JobProfile {
+        urls: vec!["http://127.0.0.1:1/unreachable".into()],
+        iterations: 1,
+        concurrency: 2,
+        engine_mode: EngineMode::HttpTurbo,
+        proxy_pool: ProxyPoolConfig {
+            enabled: true,
+            rotation: ProxyRotation::StickyPerWorker,
+            proxies: vec!["http://127.0.0.1:1".into()],
+        },
+        timing: TimingConfig {
+            interval_ms: 0,
+            jitter_ms: 0,
+            timeout_ms: 500,
+        },
+        ..JobProfile::default()
+    };
+    engine.start(fail_prof).unwrap();
+    engine.wait_for_completion().await;
+    let snap = engine.snapshot();
+    assert_eq!(snap.total_errors, 2);
+}
+
+#[tokio::test]
+async fn test_cdp_error_branches_exhaustively() {
+    let rb = ResourceBlockConfig {
+        block_images: false,
+        block_media: false,
+        block_fonts: false,
+        block_stylesheets: false,
+        block_trackers: false,
+        custom_patterns: vec![],
+    };
+
+    // Unreachable WS
+    let c_dead = CdpClient::new("ws://127.0.0.1:1/bad", 300);
+    assert!(c_dead
+        .run_isolated_tab_cycle("https://example.com", None, None, &rb, &[])
+        .await
+        .is_err());
+
+    // Assertion failed
+    let (ws_assert, _) = spawn_mock_cdp_server(MockCdpMode::Normal {
+        assert_found: false,
+    })
+    .await;
+    let err = CdpClient::new(ws_assert, 1000)
+        .run_isolated_tab_cycle(
+            "https://example.com",
+            None,
+            None,
+            &rb,
+            &[ActionStep::AssertText {
+                text: "Missing".into(),
+            }],
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, TabloomError::Cdp(_)));
+
+    // All protocol failure modes
+    for mode in [
+        MockCdpMode::ErrorOnNavigate,
+        MockCdpMode::MissingContextId,
+        MockCdpMode::MissingTargetId,
+        MockCdpMode::MissingSessionId,
+        MockCdpMode::CloseImmediately,
+        MockCdpMode::InvalidJson,
+    ] {
+        let (ws, _) = spawn_mock_cdp_server(mode).await;
+        let res = CdpClient::new(ws, 1000)
+            .run_isolated_tab_cycle("https://example.com", None, None, &rb, &[])
+            .await;
+        assert!(res.is_err());
+    }
+}
+
+#[test]
+fn test_all_platform_names_and_empty_flags_and_sys_log() {
+    assert_eq!(TargetPlatform::Windows.as_str(), "windows");
+    assert_eq!(TargetPlatform::MacOs.as_str(), "macos");
+    assert_eq!(TargetPlatform::Linux.as_str(), "linux");
+    assert_eq!(TargetPlatform::Android.as_str(), "android");
+
+    let empty_flags = BrowserFlags {
+        headless: false,
+        disable_gpu: false,
+        incognito: false,
+        disable_extensions: false,
+        start_maximized: false,
+        disable_notifications: false,
+        disable_web_security: false,
+        no_sandbox: false,
+        disable_dev_shm: false,
+        extra_args: vec![],
+    };
+    assert!(empty_flags.to_cli_args().is_empty());
+
+    let buf = LogBuffer::new(2);
+    buf.push(LogLevel::Info, None, "system ready");
+    assert!(buf.export_text().contains("[SYS] system ready"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_stop_while_paused_and_stop_during_delay() {
+    let (url, _) = spawn_mock_http_server().await;
+    let engine = TabloomEngine::new(50);
+
+    let prof = JobProfile {
+        urls: vec![url.clone()],
+        iterations: 0,
+        concurrency: 4,
+        engine_mode: EngineMode::HttpTurbo,
+        timing: TimingConfig {
+            interval_ms: 5_000,
+            jitter_ms: 0,
+            timeout_ms: 2_000,
+        },
+        ..JobProfile::default()
+    };
+    engine.start(prof).unwrap();
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    engine.pause().unwrap();
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    engine.stop().await.unwrap();
+    assert!(!engine.is_running());
+}
