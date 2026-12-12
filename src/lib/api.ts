@@ -1,3 +1,7 @@
+function clonePlain<T>(value: T): T {
+  return JSON.parse(JSON.stringify(value)) as T;
+}
+
 import type {
   AppSettings,
   EngineSnapshot,
@@ -94,10 +98,10 @@ export function createMockApi(): TabloomApi {
       };
     },
     async getSettings() {
-      return structuredClone(settings);
+      return clonePlain(settings);
     },
     async saveSettings(next) {
-      settings = structuredClone(next);
+      settings = clonePlain(next);
     },
     async exportSettingsJson() {
       return JSON.stringify(settings, null, 2);
@@ -105,10 +109,10 @@ export function createMockApi(): TabloomApi {
     async importSettingsJson(raw) {
       const parsed = JSON.parse(raw) as AppSettings;
       settings = parsed;
-      return structuredClone(settings);
+      return clonePlain(settings);
     },
     async startJob(profile) {
-      activeProfile = structuredClone(profile);
+      activeProfile = clonePlain(profile);
       running = true;
       paused = false;
       pushLog("INFO", null, `Launched ${profile.concurrency} workers in ${profile.engine_mode} mode`);
