@@ -1,71 +1,41 @@
-# Security Policy for Advanced Tab Manager Pro
+# Security Policy for Tabloom
 
-The security of **Advanced Tab Manager Pro** is a top priority. This document outlines the procedures for reporting security vulnerabilities and the project’s approach to handling them. We appreciate the community’s help in keeping this project secure.
-
-## Table of Contents
-
-- [Supported Versions](#supported-versions)
-- [Reporting a Vulnerability](#reporting-a-vulnerability)
-- [Security Practices](#security-practices)
-- [Contact](#contact)
+The security of **Tabloom** is a top priority. This document outlines supported versions, how to report vulnerabilities responsibly, and our core security practices.
 
 ## Supported Versions
 
-Security updates are provided for the following versions of **Advanced Tab Manager Pro**:
+| Version | Status |
+| :--- | :--- |
+| `v2.x` (`v2.0.0-beta.1`+) | ✅ Actively supported |
+| `v1.4.0` (Legacy Python) | ⚠️ Critical security fixes only |
+| `< v1.4.0` | ❌ Unsupported — please upgrade |
 
-| Version | Supported          |
-|---------|--------------------|
-| v1.4.0  | ✅                |
-| < 1.4.0 | ❌ (Please update) |
-
-We recommend always using the latest version to ensure you have the most recent security patches. Check the [Releases](https://github.com/VoxDroid/Advanced-Tab-Manager/releases) page for the latest version.
+Check the [Releases](https://github.com/VoxDroid/Tabloom/releases) page for the latest version.
 
 ## Reporting a Vulnerability
 
-If you discover a security vulnerability, please report it promptly and responsibly. To report a vulnerability:
+If you discover a security vulnerability, please report it privately before any public disclosure:
 
-1. **Do Not Disclose Publicly**: Avoid sharing details of the vulnerability in public forums, such as GitHub Issues, Discussions, or social media, until it has been addressed.
-2. **Submit a Report**:
-   - **Preferred Method**: Email the developer at [izeno.contact@gmail.com](mailto:izeno.contact@gmail.com) with the subject line “Security Vulnerability: Advanced Tab Manager Pro”.
-   - **Alternative Method**: For non-sensitive issues, use the **Security Report** issue template on the [Issues](https://github.com/VoxDroid/Advanced-Tab-Manager/issues) page, but avoid including sensitive details.
-3. **Include Details**:
-   - A clear description of the vulnerability.
-   - Steps to reproduce the issue.
-   - Potential impact (e.g., data exposure, unauthorized access).
-   - Your contact information for follow-up.
-4. **Response Process**:
-   - You will receive an acknowledgment within 48 hours.
-   - The developer will investigate and prioritize the issue.
-   - A fix will be developed and released as soon as possible, with credit to the reporter (if desired).
-   - You will be notified when the issue is resolved.
+1. **Email**: Send details to [izeno.contact@gmail.com](mailto:izeno.contact@gmail.com) with the subject line `"Security Vulnerability: Tabloom"`.
+2. **Include**:
+   - A clear description of the vulnerability and affected component (Rust core, CDP bridge, Tauri IPC, Android APK, or CLI).
+   - Steps to reproduce or a proof of concept.
+   - Potential impact and any suggested mitigation.
+3. **Response Timeline**:
+   - Acknowledgment within **48 hours**.
+   - Investigation, fix development, and coordinated release with optional reporter credit.
+
+For non-sensitive security hardening suggestions, you may also use the **Security Report** template on [GitHub Issues](https://github.com/VoxDroid/Tabloom/issues).
 
 ## Security Practices
 
-To ensure the security of **Advanced Tab Manager Pro**, the project follows these practices:
-
-- **Dependency Management**: Dependencies (e.g., PyQt6, selenium) are regularly updated to address known vulnerabilities.
-- **Process Isolation**: Chrome and ChromeDriver processes are carefully managed to prevent resource leaks or unauthorized access.
-- **Error Handling**: Comprehensive error detection and logging minimize the risk of exploitation.
-- **Secure Configuration**: Options like proxy settings and custom user agents are validated to prevent misuse.
-- **Community Feedback**: Security reports from the community are taken seriously and addressed promptly.
-
-Users are encouraged to:
-- Keep their system and dependencies updated.
-- Use the latest version of [Google Chrome](https://www.google.com/chrome/).
-- Avoid running the application with unnecessary permissions (e.g., as an administrator).
-
-## Contact
-
-For security-related inquiries, contact the developer at:
-
-- **Email**: [izeno.contact@gmail.com](mailto:izeno.contact@gmail.com)
-  - Use “Security Vulnerability: Advanced Tab Manager Pro” in the subject line for clarity.
-
-For general support, refer to the [SUPPORT.md](https://github.com/VoxDroid/Advanced-Tab-Manager/blob/main/SUPPORT.md) file.
-
-Thank you for helping keep **Advanced Tab Manager Pro** secure!
+- **Memory-Safe Async Core**: Engine execution, WebSocket CDP framing, proxy URI validation, and config deserialization are implemented in safe Rust (`crates/tabloom-core`).
+- **Tauri v2 Capability Scoping**: Frontend-to-backend permissions are explicitly declared in `src-tauri/capabilities/default.json`.
+- **Resource Guardrails**: Built-in `sysinfo` CPU/RAM guardrails prevent runaway worker exhaustion.
+- **No Credential Storage in Logs**: Ring-buffer logs avoid leaking sensitive credentials; users should still review exported logs before sharing them publicly.
+- **Least Privilege**: Avoid running Tabloom or remote Chromium CDP endpoints exposed to untrusted public networks without authentication or SSH tunneling.
 
 ---
 
 **Developed by [VoxDroid](https://github.com/VoxDroid)**  
-[GitHub](https://github.com/VoxDroid) | [Ko-fi](https://ko-fi.com/izeno)
+[GitHub](https://github.com/VoxDroid/Tabloom) | [Ko-fi](https://ko-fi.com/izeno)

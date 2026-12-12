@@ -1,52 +1,39 @@
 # Pull Request
 
-Thank you for contributing to Advanced Tab Manager! Please complete this template to help us review your changes efficiently. Ensure your submission complies with our Contributing Guidelines, Code of Conduct, and Security Policy. Do not include unverified links or promotional content, as they will be considered spam.
+Thank you for contributing to **Tabloom**! Please complete this template to help review your changes efficiently.
 
 ## Description
 
-Describe your changes in detail. What problem does this solve, or what feature does it add?
+Describe what this PR changes and why.
 
 ## Related Issue
 
-Link to the issue this PR addresses, if applicable (e.g., `Fixes #123`).
+Link any related issue (e.g., `Fixes #123`).
 
 ## Type of Change
 
-- \[ \] Bug fix (non-breaking change that fixes an issue)
-- \[ \] New feature (non-breaking change that adds functionality)
-- \[ \] Breaking change (fix or feature that changes existing functionality)
-- \[ \] Documentation update
-- \[ \] Security fix
-- \[ \] Other (please describe):
+- [ ] Bug fix (non-breaking change that fixes an issue)
+- [ ] New feature (non-breaking change that adds functionality)
+- [ ] Breaking change (fix or feature that changes existing functionality)
+- [ ] Documentation update
+- [ ] CI / Build / Release update
+- [ ] Security fix
 
-## How Has This Been Tested?
+## Verification & Testing
 
-Describe how you tested your changes, including:
-
-- Platforms tested (e.g., Windows, macOS, Linux).
-- Python version (e.g., 3.9.5).
-- Briefcase command used (e.g., `briefcase run windows`).
-- Specific scenarios (e.g., downloading a post, UI interaction).
-- Any automated tests added or updated.
+- **Platforms tested**: (e.g., Windows, macOS, Linux, Android, Headless VPS CLI)
+- **Rust checks**: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo llvm-cov --workspace --summary-only --fail-under-lines 100`
+- **Frontend checks**: `npm run check`, `npm run test:coverage`, `npm run build`
+- **Additional scenarios tested**:
 
 ## Checklist
 
-- \[ \] My code follows the Contributing Guidelines and Code of Conduct.
-- \[ \] My changes adhere to PEP 8 style guidelines.
-- \[ \] I have tested my changes thoroughly using Briefcase on at least one supported platform.
-- \[ \] I have updated the documentation (e.g., `README.md`, `SUPPORT.md`, in-app Help tab) if necessary.
-- \[ \] My changes do not introduce new dependencies without prior discussion.
-- \[ \] I have not included unverified links or promotional content.
-- \[ \] For security-related changes, I have followed the Security Policy.
+- [ ] My code follows [CONTRIBUTING.md](CONTRIBUTING.md) and [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md).
+- [ ] Rust and Svelte 5 test coverage remains at **100%**.
+- [ ] Documentation (`README.md`, `CHANGELOG.md`, `SUPPORT.md`) is updated where applicable.
+- [ ] No unintended build artifacts or secrets are committed.
+- [ ] For security-related changes, I followed [SECURITY.md](SECURITY.md).
 
 ## Screenshots or Logs (if applicable)
 
-If your changes affect the UI or produce specific outputs, attach screenshots or logs to demonstrate the results.
-
-## Additional Notes
-
-Provide any other context, such as challenges faced, trade-offs made, or future work needed.
-
----
-
-**Note**: Maintainers may request changes or additional information. Please respond promptly to feedback to ensure a smooth review process.
+Attach screenshots or logs demonstrating UI or engine changes.
