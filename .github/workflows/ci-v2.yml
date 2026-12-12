@@ -76,3 +76,42 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Run 100x concurrency tests and coverage
         run: cargo llvm-cov --workspace --summary-only --fail-under-lines 90
+
+  frontend-svelte:
+    name: Svelte 5 Frontend (Check, 100% Coverage, Build)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+      - run: npm ci
+      - run: npm run check
+      - run: npm run test:coverage
+      - run: npm run build
+
+  tauri-cross-platform-check:
+    name: Tauri v2 Check (${{ matrix.os }})
+    needs: [rust-core-and-cli, frontend-svelte]
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install Linux WebKitGTK deps
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
+      - run: npm ci
+      - run: npm run build
+      - name: Verify Tauri v2 crate compiles cleanly
+        run: cargo check --manifest-path src-tauri/Cargo.toml
