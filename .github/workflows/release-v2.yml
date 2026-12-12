@@ -49,12 +49,13 @@ jobs:
           tagName: ${{ github.event_name == 'push' && github.ref_name || inputs.tag_name }}
           releaseName: "Tabloom ${{ github.event_name == 'push' && github.ref_name || inputs.tag_name }}"
           releaseBody: |
-            ## Tabloom v2 — Cel-Shaded Studio Instrument
-            - **100x+ Concurrency**: Rust 3-tier async engine (`HttpTurbo`, `PooledCdp`, `DedicatedWindow`)
-            - **Headless Blender Studio Assets**: Cohesive cel-shaded 2D-outline icons across desktop & mobile
-            - **Cross-Platform**: Windows, macOS, Linux installers + Android APK + Headless VPS CLI
+            ## Tabloom ${{ github.event_name == 'push' && github.ref_name || inputs.tag_name }}
+            Lightweight, high-concurrency tab and browser automation tool built with **Rust, Tauri v2, and Svelte 5**.
+            - **3-Tier Rust Async Engine**: `http_turbo` (1,000+ async HTTP workers), `pooled_cdp` (100x+ multiplexed CDP tabs), and `dedicated_window` / Android Remote CDP Bridge
+            - **Automation & Safety**: Proxy pool rotation, built-in resource blocking, action recipes, live `sysinfo` telemetry, and RAM/CPU auto-throttle guardrails
+            - **Cross-Platform**: Windows, macOS, Linux installers + Signed Android APK + Headless VPS CLI
           releaseDraft: true
-          prerelease: true
+          prerelease: false
           args: ${{ matrix.args }}
 
   build-android-apk:
@@ -90,11 +91,70 @@ jobs:
           npx --yes @tauri-apps/cli@2 android init --ci
           cp -r src-tauri/icons/android/* src-tauri/gen/android/app/src/main/res/ || true
           npx --yes @tauri-apps/cli@2 android build --apk --target aarch64
-      - name: Upload Android APK Artifact
+      - name: Zipalign & Sign Android APK
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          BUILD_TOOLS="$ANDROID_HOME/build-tools/34.0.0"
+          UNSIGNED_APK="$(find src-tauri/gen/android/app/build/outputs/apk -name '*.apk' -type f | head -n 1)"
+          if [ -z "$UNSIGNED_APK" ]; then
+            echo "No APK found to sign" >&2
+            exit 1
+          fi
+
+          VERSION="$(node -p "require('./src-tauri/tauri.conf.json').version")"
+          OUT_DIR="dist-android"
+          mkdir -p "$OUT_DIR"
+          ALIGNED_APK="$OUT_DIR/aligned.apk"
+          SIGNED_APK="$OUT_DIR/Tabloom_${VERSION}_android-arm64.apk"
+
+          "$BUILD_TOOLS/zipalign" -f -p 4 "$UNSIGNED_APK" "$ALIGNED_APK"
+
+          KS_PATH="$RUNNER_TEMP/tabloom-release.jks"
+          if [ -n "${ANDROID_KEYSTORE_BASE64:-}" ]; then
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$KS_PATH"
+            KS_PASS="$ANDROID_KEYSTORE_PASSWORD"
+            KEY_ALIAS="$ANDROID_KEY_ALIAS"
+            KEY_PASS="$ANDROID_KEY_PASSWORD"
+          else
+            KS_PASS="tabloom-ephemeral-signing-key"
+            KEY_ALIAS="tabloom-ephemeral"
+            KEY_PASS="$KS_PASS"
+            keytool -genkeypair -v \
+              -keystore "$KS_PATH" \
+              -storetype PKCS12 \
+              -alias "$KEY_ALIAS" \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -storepass "$KS_PASS" \
+              -keypass "$KEY_PASS" \
+              -dname "CN=Tabloom, OU=VoxDroid, O=VoxDroid, L=Unknown, ST=Unknown, C=US" \
+              >/dev/null 2>&1
+          fi
+
+          "$BUILD_TOOLS/apksigner" sign \
+            --ks "$KS_PATH" \
+            --ks-key-alias "$KEY_ALIAS" \
+            --ks-pass "pass:$KS_PASS" \
+            --key-pass "pass:$KEY_PASS" \
+            --v1-signing-enabled true \
+            --v2-signing-enabled true \
+            --v3-signing-enabled true \
+            --out "$SIGNED_APK" \
+            "$ALIGNED_APK"
+
+          "$BUILD_TOOLS/apksigner" verify --verbose "$SIGNED_APK"
+          rm -f "$KS_PATH" "$ALIGNED_APK"
+      - name: Upload Signed Android APK Artifact
         uses: actions/upload-artifact@v4
         with:
           name: tabloom-v2-android-apk
-          path: src-tauri/gen/android/app/build/outputs/apk/**/*.apk
+          path: dist-android/Tabloom_*_android-arm64.apk
 
   build-headless-cli:
     name: Headless VPS CLI (${{ matrix.os }})

@@ -109,10 +109,10 @@ Download the latest binaries from [GitHub Releases](https://github.com/VoxDroid/
 | **Windows** | `Tabloom_*_x64_en-US.msi`, `Tabloom_*_x64-setup.exe` |
 | **macOS (Apple Silicon)** | `Tabloom_*_aarch64.dmg`, `Tabloom_aarch64.app.tar.gz` |
 | **Linux** | `Tabloom_*_amd64.AppImage`, `Tabloom_*_amd64.deb`, `Tabloom-*-1.x86_64.rpm` |
-| **Android** | `Tabloom_*_android-universal-unsigned.apk` |
+| **Android (ARM64)** | `Tabloom_*_android-arm64.apk` (signed with APK Signature Scheme v2/v3) |
 | **Headless VPS CLI** | `tabloom-cli-linux-x86_64`, `tabloom-cli-macos-arm64`, `tabloom-cli-windows-x86_64.exe` |
 
-> **Note on Unsigned Builds**: Current release binaries (including the Android APK) are unsigned. On macOS, Windows, or Android you may need to allow installation from unknown/unidentified developers.
+> **Note on Code Signing**: Desktop installers (Windows/macOS) are currently unsigned—you may need to allow installation from unidentified developers. The Android APK is self-signed with a persistent release key (v2/v3); enable **Install unknown apps** on your device to sideload it.
 
 ---
 
