@@ -73,7 +73,7 @@ fn import_settings_json(
 }
 
 #[tauri::command]
-fn start_job(state: State<'_, AppState>, profile: JobProfile) -> Result<(), String> {
+async fn start_job(state: State<'_, AppState>, profile: JobProfile) -> Result<(), String> {
     validate_engine_for_platform(
         detect_platform(),
         profile.engine_mode,
