@@ -2,16 +2,14 @@
 __pycache__/
 *.py[cod]
 *$py.class
+.coverage
+.coverage.*
 
-# OSX useful to ignore
+# macOS
 *.DS_Store
 .AppleDouble
 .LSOverride
-
-# Thumbnails
 ._*
-
-# Files that might appear in the root of a volume
 .DocumentRevisions-V100
 .fseventsd
 .Spotlight-V100
@@ -20,22 +18,20 @@ __pycache__/
 .VolumeIcon.icns
 .com.apple.timemachine.donotpresent
 
-# Directories potentially created on remote AFP share
+# Network shares
 .AppleDB
 .AppleDesktop
 Network Trash Folder
 Temporary Items
 .apdisk
 
-# C extensions
+# C extensions & Python packaging (legacy v1)
 *.so
-
-# Distribution / packaging
 .Python
 env/
+.venv/
 build/
 develop-eggs/
-dist/
 downloads/
 eggs/
 .eggs/
@@ -48,30 +44,24 @@ var/
 *.egg-info/
 .installed.cfg
 *.egg
+/.app
+/.briefcase
 
-# IntelliJ Idea family of suites
-.idea
+# IDEs
+.idea/
 *.iml
-## File-based project format:
 *.ipr
 *.iws
-## mpeltonen/sbt-idea plugin
-.idea_modules/
+.vscode/
 
-# Briefcase log files
+# Logs
 logs/
 
-
-# Advanced Tab Manager
-/.app
-/.venv
-
-# Briefcase
-/.briefcase
-# Tauri / Svelte v2
+# Tabloom v2 (Tauri / Svelte / Rust)
 node_modules/
 dist/
 target/
 src-tauri/target/
+src-tauri/gen/
 .svelte-kit/
 coverage/

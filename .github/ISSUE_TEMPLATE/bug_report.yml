@@ -1,19 +1,19 @@
 name: Bug Report
-description: Report a bug or issue with Advanced-Tab-Manager
-labels: ["bug", "triage"] 
+description: Report a bug or issue with Tabloom
+labels: ["bug", "triage"]
 assignees: ["VoxDroid"]
 body:
   - type: markdown
     attributes:
       value: |
-        Please follow our [Contributing Guidelines](https://github.com/VoxDroid/Advanced-Tab-Manager/blob/main/CONTRIBUTING.md). Do not post unverified links or promotional content, as they will be considered spam and may lead to restrictions.
+        Please follow our [Contributing Guidelines](https://github.com/VoxDroid/Tabloom/blob/main/CONTRIBUTING.md).
   - type: checkboxes
     id: guidelines
     attributes:
       label: Guidelines
       description: Confirm that you have read and agree to follow our guidelines.
       options:
-        - label: I have read the [Contributing Guidelines](https://github.com/VoxDroid/Advanced-Tab-Manager/blob/main/CONTRIBUTING.md) and agree to follow them.
+        - label: I have read the [Contributing Guidelines](https://github.com/VoxDroid/Tabloom/blob/main/CONTRIBUTING.md) and agree to follow them.
           required: true
   - type: textarea
     id: description
@@ -52,29 +52,44 @@ body:
   - type: dropdown
     id: environment
     attributes:
-      label: Environment
-      description: What environment are you using?
+      label: Platform
+      description: Which platform are you running Tabloom on?
       options:
         - Windows
         - macOS
         - Linux
+        - Android
+        - Headless VPS CLI
         - Other
       default: 0
     validations:
       required: true
+  - type: dropdown
+    id: engine-mode
+    attributes:
+      label: Engine Mode
+      description: Which engine mode was active?
+      options:
+        - http_turbo
+        - pooled_cdp
+        - dedicated_window
+        - N/A
+      default: 1
+    validations:
+      required: false
   - type: input
     id: version
     attributes:
-      label: Project Version
-      description: What version of Advanced-Tab-Manager are you using?
-      placeholder: e.g., v1.0.0
+      label: Tabloom Version
+      description: What version of Tabloom are you using?
+      placeholder: e.g., v2.0.0-beta.1
     validations:
       required: false
   - type: textarea
     id: screenshots
     attributes:
       label: Screenshots or Logs
-      description: If applicable, attach screenshots or logs to help explain the issue.
+      description: Attach screenshots or exported logs from the Logs workspace if applicable.
       placeholder: Drag and drop files here or paste logs...
     validations:
       required: false

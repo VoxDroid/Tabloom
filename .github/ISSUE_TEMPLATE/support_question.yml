@@ -1,19 +1,19 @@
 name: Support Question
-description: Ask a question or seek help with using Advanced Tab Manager
-labels: ["question", "triage"] 
+description: Ask a question or seek help with using Tabloom
+labels: ["question", "triage"]
 body:
   - type: markdown
     attributes:
       value: |
-        Please follow our [Contributing Guidelines](https://github.com/VoxDroid/Advanced-Tab-Manager/blob/main/CONTRIBUTING.md). Do not post unverified links or promotional content, as they will be considered spam and may lead to restrictions.
-        For general help, consider checking the [Support page](https://github.com/VoxDroid/Advanced-Tab-Manager/blob/main/SUPPORT.md) or starting a thread in [Discussions](https://github.com/VoxDroid/Advanced-Tab-Manager/discussions).
+        Please follow our [Contributing Guidelines](https://github.com/VoxDroid/Tabloom/blob/main/CONTRIBUTING.md).
+        For general help, check [SUPPORT.md](https://github.com/VoxDroid/Tabloom/blob/main/SUPPORT.md) or start a thread in [Discussions](https://github.com/VoxDroid/Tabloom/discussions).
   - type: checkboxes
     id: guidelines
     attributes:
       label: Guidelines
       description: Confirm that you have read and agree to follow our guidelines.
       options:
-        - label: I have read the [Contributing Guidelines](https://github.com/VoxDroid/Advanced-Tab-Manager/blob/main/CONTRIBUTING.md) and agree to follow them.
+        - label: I have read the [Contributing Guidelines](https://github.com/VoxDroid/Tabloom/blob/main/CONTRIBUTING.md) and agree to follow them.
           required: true
   - type: textarea
     id: question
@@ -27,11 +27,11 @@ body:
     id: context
     attributes:
       label: Context
-      description: Provide any relevant details about your setup or what you’ve tried.
+      description: Provide relevant details about your setup or what you have tried.
       placeholder: |
-        - Environment: [e.g., Windows 11]
-        - Version: [e.g., v1.0.0]
-        - What you’ve tried: [e.g., checked documentation]
+        - Platform: [e.g., Windows 11, Ubuntu 24.04, Android 14]
+        - Version: [e.g., v2.0.0-beta.1]
+        - What you've tried: [e.g., checked README]
     validations:
       required: false
   - type: dropdown
@@ -41,8 +41,10 @@ body:
       description: What is this question about?
       options:
         - Installation
-        - Usage
-        - Configuration
+        - Engine / CDP / Proxies
+        - Android / Remote Bridge
+        - Headless VPS CLI
+        - v1 Migration
         - Other
       default: 0
     validations:

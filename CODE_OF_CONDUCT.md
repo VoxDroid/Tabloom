@@ -1,15 +1,6 @@
-# Code of Conduct for Advanced Tab Manager Pro
+# Code of Conduct for Tabloom
 
-The **Advanced Tab Manager Pro** community is dedicated to providing a welcoming, inclusive, and harassment-free environment for everyone, regardless of background, identity, or experience level. This Code of Conduct outlines our expectations for all participants and the consequences for unacceptable behavior.
-
-## Table of Contents
-
-- [Our Pledge](#our-pledge)
-- [Expected Behavior](#expected-behavior)
-- [Unacceptable Behavior](#unacceptable-behavior)
-- [Reporting Violations](#reporting-violations)
-- [Enforcement](#enforcement)
-- [Attribution](#attribution)
+The **Tabloom** community is dedicated to providing a welcoming, inclusive, and harassment-free experience for everyone, regardless of background, identity, or experience level.
 
 ## Our Pledge
 
@@ -17,55 +8,32 @@ We, as contributors and maintainers, pledge to make participation in our project
 
 ## Expected Behavior
 
-To foster a positive and collaborative environment, we expect all participants to:
-
 - **Be Respectful**: Treat others with kindness, empathy, and respect.
 - **Be Inclusive**: Welcome diverse perspectives and encourage participation from all community members.
-- **Be Collaborative**: Provide constructive feedback and work together to improve the project.
-- **Be Professional**: Communicate clearly and avoid personal attacks or derogatory language.
-- **Follow Guidelines**: Adhere to the project’s [CONTRIBUTING.md](https://github.com/VoxDroid/Advanced-Tab-Manager/blob/main/CONTRIBUTING.md) and [SECURITY.md](https://github.com/VoxDroid/Advanced-Tab-Manager/blob/main/SECURITY.md) guidelines.
+- **Be Collaborative**: Provide constructive feedback and work together to improve Tabloom.
+- **Follow Project Guidelines**: Adhere to [CONTRIBUTING.md](CONTRIBUTING.md) and [SECURITY.md](SECURITY.md).
 
 ## Unacceptable Behavior
 
-The following behaviors are considered unacceptable and will not be tolerated:
-
-- **Harassment**: Any form of harassment, including offensive comments, trolling, or personal attacks related to gender, sexual orientation, race, religion, or other personal characteristics.
-- **Discrimination**: Discriminatory remarks or actions that exclude or marginalize individuals.
-- **Inappropriate Content**: Sharing sexualized content, violent imagery, or other material that violates community standards.
-- **Disruptive Behavior**: Trolling, spamming, or derailing discussions in Issues, Discussions, or other community spaces.
-- **Privacy Violations**: Sharing private information about others without consent.
-- **Other Unethical Conduct**: Any behavior that violates the spirit of this Code of Conduct or local laws.
+- Harassment, trolling, or personal attacks.
+- Discrimination or exclusionary behavior.
+- Sharing inappropriate, violent, or non-consensual content.
+- Disruptive spamming or derailing discussions.
+- Publishing others' private information without consent.
 
 ## Reporting Violations
 
-If you experience or witness behavior that violates this Code of Conduct, please report it promptly:
+Report violations confidentially to the maintainer:
+- **Email**: [izeno.contact@gmail.com](mailto:izeno.contact@gmail.com) with subject `"Code of Conduct Violation: Tabloom"`.
+- **GitHub**: For non-sensitive concerns, open a [Support Question](https://github.com/VoxDroid/Tabloom/issues) without including private personal details.
 
-- **Contact the Developer**:
-  - Email: [izeno.contact@gmail.com](mailto:izeno.contact@gmail.com)
-  - Subject: “Code of Conduct Violation: Advanced Tab Manager Pro”
-  - Include a detailed description of the incident, including screenshots or logs if applicable.
-- **GitHub Issues**: For non-sensitive violations, use the **General Inquiry** issue template on the [Issues](https://github.com/VoxDroid/Advanced-Tab-Manager/issues) page, but avoid including personal details.
-
-Reports will be handled confidentially, and retaliation against reporters will not be tolerated.
-
-## Enforcement
-
-Violations of this Code of Conduct will be reviewed by the project maintainers. Consequences may include:
-
-- **Warning**: A private or public warning to cease the behavior.
-- **Temporary Ban**: Temporary suspension from participating in the project’s community spaces (e.g., Issues, Discussions).
-- **Permanent Ban**: Permanent removal from the project’s community spaces.
-- **Other Actions**: Additional measures as deemed appropriate to address the violation.
-
-Maintainers reserve the right to remove, edit, or reject contributions (e.g., comments, issues, pull requests) that violate this Code of Conduct.
+All reports are reviewed confidentially without retaliation. Enforcement may include warnings, temporary bans, or permanent removal from community spaces.
 
 ## Attribution
 
-This Code of Conduct is adapted from the [Contributor Covenant](https://www.contributor-covenant.org), version 2.1, available at [https://www.contributor-covenant.org/version/2/1/code_of_conduct.html](https://www.contributor-covenant.org/version/2/1/code_of_conduct.html).
-
-Thank you for helping make the **Advanced Tab Manager Pro** community a welcoming and respectful place for everyone!
+Adapted from the [Contributor Covenant](https://www.contributor-covenant.org), version 2.1 ([code_of_conduct.html](https://www.contributor-covenant.org/version/2/1/code_of_conduct.html)).
 
 ---
 
 **Developed by [VoxDroid](https://github.com/VoxDroid)**  
-[GitHub](https://github.com/VoxDroid) | [Ko-fi](https://ko-fi.com/izeno)
+[GitHub](https://github.com/VoxDroid/Tabloom) | [Ko-fi](https://ko-fi.com/izeno)
