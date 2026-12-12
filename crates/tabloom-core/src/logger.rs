@@ -1,5 +1,5 @@
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -53,7 +53,7 @@ impl LogBuffer {
         worker_id: Option<usize>,
         message: impl Into<String>,
     ) -> LogEntry {
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         let id = guard.next_id;
         guard.next_id += 1;
         let timestamp_ms = SystemTime::now()
@@ -80,7 +80,7 @@ impl LogBuffer {
         worker_filter: Option<usize>,
         search: Option<&str>,
     ) -> Vec<LogEntry> {
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         let needle = search.map(|s| s.to_lowercase());
         guard
             .entries
@@ -97,14 +97,14 @@ impl LogBuffer {
     }
 
     pub fn clear(&self) {
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         guard.entries.clear();
     }
 
     pub fn len(&self) -> usize {
         self.inner
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .entries
             .len()
     }
@@ -114,7 +114,7 @@ impl LogBuffer {
     }
 
     pub fn export_text(&self) -> String {
-        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         guard
             .entries
             .iter()

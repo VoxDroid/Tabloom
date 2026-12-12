@@ -163,8 +163,7 @@ impl CdpClient {
                     .await?;
                 }
                 ActionStep::ClickSelector { selector } => {
-                    let sel = serde_json::to_string(selector)
-                        .map_err(|e| TabloomError::Serialization(e.to_string()))?;
+                    let sel = json!(selector).to_string();
                     let expr = format!("document.querySelector({sel})?.click()");
                     send_cmd(
                         "Runtime.evaluate",
@@ -174,8 +173,7 @@ impl CdpClient {
                     .await?;
                 }
                 ActionStep::AssertText { text } => {
-                    let needle = serde_json::to_string(text)
-                        .map_err(|e| TabloomError::Serialization(e.to_string()))?;
+                    let needle = json!(text).to_string();
                     let expr = format!("(document.body?.innerText || '').includes({needle})");
                     let res = send_cmd(
                         "Runtime.evaluate",

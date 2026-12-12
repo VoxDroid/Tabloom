@@ -801,3 +801,54 @@ async fn test_stop_while_paused_and_stop_during_delay() {
     engine.stop().await.unwrap();
     assert!(!engine.is_running());
 }
+
+#[tokio::test]
+async fn test_cdp_handshake_timeout_and_response_timeout() {
+    let rb = ResourceBlockConfig {
+        block_images: false,
+        block_media: false,
+        block_fonts: false,
+        block_stylesheets: false,
+        block_trackers: false,
+        custom_patterns: vec![],
+    };
+
+    // 1. Handshake timeout: TCP server accepts socket and stalls without HTTP/WS upgrade
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let stall_handshake = tokio::spawn(async move {
+        if let Ok((_sock, _)) = listener.accept().await {
+            tokio::time::sleep(Duration::from_millis(400)).await;
+        }
+    });
+    let err = CdpClient::new(format!("ws://{addr}/devtools/browser"), 100)
+        .run_isolated_tab_cycle("https://example.com", None, None, &rb, &[])
+        .await
+        .unwrap_err();
+    assert!(
+        err.to_string().contains("connection timed out"),
+        "unexpected err: {err}"
+    );
+    let _ = stall_handshake.await;
+
+    // 2. Response timeout: WS server completes handshake, reads request, then stalls without replying
+    let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr2 = listener2.local_addr().unwrap();
+    let stall_resp = tokio::spawn(async move {
+        if let Ok((stream, _)) = listener2.accept().await {
+            if let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await {
+                let _ = ws.next().await;
+                tokio::time::sleep(Duration::from_millis(400)).await;
+            }
+        }
+    });
+    let err2 = CdpClient::new(format!("ws://{addr2}/devtools/browser"), 100)
+        .run_isolated_tab_cycle("https://example.com", None, None, &rb, &[])
+        .await
+        .unwrap_err();
+    assert!(
+        err2.to_string().contains("timeout waiting for"),
+        "unexpected err2: {err2}"
+    );
+    let _ = stall_resp.await;
+}

@@ -75,7 +75,7 @@ jobs:
       - name: Run clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Run 100x concurrency tests and coverage
-        run: cargo llvm-cov --workspace --summary-only --fail-under-lines 90
+        run: cargo llvm-cov --workspace --summary-only --fail-under-lines 95
 
   frontend-svelte:
     name: Svelte 5 Frontend (Check, 100% Coverage, Build)

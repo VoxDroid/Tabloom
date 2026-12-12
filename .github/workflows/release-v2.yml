@@ -1,0 +1,119 @@
+name: Tabloom v2 Release (Desktop + Android APK + CLI)
+
+on:
+  push:
+    tags:
+      - 'v2.*'
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: 'Release tag (e.g. v2.0.0-beta.1)'
+        required: false
+        default: 'v2.0.0-preview'
+
+permissions:
+  contents: write
+
+jobs:
+  build-desktop:
+    name: Desktop Installer (${{ matrix.platform }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: ubuntu-22.04
+            args: ''
+          - platform: macos-latest
+            args: ''
+          - platform: windows-latest
+            args: ''
+    runs-on: ${{ matrix.platform }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install Linux WebKitGTK & AppImage dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
+      - run: npm ci
+      - name: Build Tauri v2 Desktop Bundle
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tagName: ${{ github.event_name == 'push' && github.ref_name || inputs.tag_name }}
+          releaseName: 'Tabloom ${{ github.event_name == 'push' && github.ref_name || inputs.tag_name }}'
+          releaseBody: |
+            ## Tabloom v2 — Cel-Shaded Studio Instrument
+            - **100x+ Concurrency**: Rust 3-tier async engine (`HttpTurbo`, `PooledCdp`, `DedicatedWindow`)
+            - **Headless Blender Studio Assets**: Cohesive cel-shaded 2D-outline icons across desktop & mobile
+            - **Cross-Platform**: Windows, macOS, Linux installers + Android APK + Headless VPS CLI
+          releaseDraft: true
+          prerelease: true
+          args: ${{ matrix.args }}
+
+  build-android-apk:
+    name: Android APK (Tauri v2 Mobile)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+          cache: npm
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: android-actions/setup-android@v3
+      - name: Install Android NDK & Build Tools
+        run: |
+          sdkmanager "platform-tools" "platforms;android-34" "build-tools;34.0.0" "ndk;26.3.11579264"
+          echo "NDK_HOME=$ANDROID_HOME/ndk/26.3.11579264" >> $GITHUB_ENV
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - run: npm ci
+      - run: npm run build
+      - name: Initialize & Build Android APK
+        run: |
+          npx tauri android init --ci
+          cp -r src-tauri/icons/android/* src-tauri/gen/android/app/src/main/res/ || true
+          npx tauri android build --apk --target aarch64
+      - name: Upload Android APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: tabloom-v2-android-apk
+          path: src-tauri/gen/android/app/build/outputs/apk/**/*.apk
+
+  build-headless-cli:
+    name: Headless VPS CLI (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            bin: tabloom-cli
+            artifact: tabloom-cli-linux-x86_64
+          - os: macos-latest
+            bin: tabloom-cli
+            artifact: tabloom-cli-macos-arm64
+          - os: windows-latest
+            bin: tabloom-cli.exe
+            artifact: tabloom-cli-windows-x86_64.exe
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build release CLI binary
+        run: cargo build --release -p tabloom-cli
+      - name: Upload CLI binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: target/release/${{ matrix.bin }}

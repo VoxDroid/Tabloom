@@ -72,11 +72,7 @@ impl TelemetryCollector {
         let ram_used_bytes = self.sys.used_memory();
         let ram_total_mb = ram_total_bytes / (1024 * 1024);
         let ram_used_mb = ram_used_bytes / (1024 * 1024);
-        let ram_percent = if ram_total_bytes > 0 {
-            (ram_used_bytes as f32 / ram_total_bytes as f32) * 100.0
-        } else {
-            0.0
-        };
+        let ram_percent = compute_percent(ram_used_bytes, ram_total_bytes);
 
         let (disk_total_bytes, disk_avail_bytes) =
             self.disks.iter().fold((0u64, 0u64), |(tot, av), d| {
@@ -89,11 +85,7 @@ impl TelemetryCollector {
         let gib = 1024.0_f32 * 1024.0 * 1024.0;
         let disk_total_gb = disk_total_bytes as f32 / gib;
         let disk_used_gb = disk_used_bytes as f32 / gib;
-        let disk_percent = if disk_total_bytes > 0 {
-            (disk_used_bytes as f32 / disk_total_bytes as f32) * 100.0
-        } else {
-            0.0
-        };
+        let disk_percent = compute_percent(disk_used_bytes, disk_total_bytes);
 
         SystemMetrics {
             cpu_percent,
@@ -104,5 +96,25 @@ impl TelemetryCollector {
             disk_total_gb,
             disk_percent,
         }
+    }
+}
+
+fn compute_percent(used: u64, total: u64) -> f32 {
+    if total > 0 {
+        (used as f32 / total as f32) * 100.0
+    } else {
+        0.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_compute_percent_zero_and_nonzero() {
+        assert_eq!(compute_percent(0, 0), 0.0);
+        assert_eq!(compute_percent(10, 0), 0.0);
+        assert_eq!(compute_percent(25, 100), 25.0);
     }
 }

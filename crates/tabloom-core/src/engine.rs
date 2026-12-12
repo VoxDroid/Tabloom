@@ -1,4 +1,4 @@
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -84,7 +84,10 @@ impl TabloomEngine {
     }
 
     pub fn is_running(&self) -> bool {
-        let guard = self.active_run.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = self
+            .active_run
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         guard
             .as_ref()
             .is_some_and(|run| run.handles.iter().any(|h| !h.is_finished()))
@@ -94,7 +97,10 @@ impl TabloomEngine {
         profile.validate()?;
         let proxy_selector = ProxySelector::from_config(&profile.proxy_pool)?.map(Arc::new);
 
-        let mut run_guard = self.active_run.lock().unwrap_or_else(|e| e.into_inner());
+        let mut run_guard = self
+            .active_run
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         if run_guard
             .as_ref()
             .is_some_and(|r| r.handles.iter().any(|h| !h.is_finished()))
@@ -112,8 +118,11 @@ impl TabloomEngine {
             ));
         }
 
-        *self.engine_mode.lock().unwrap_or_else(|e| e.into_inner()) = profile.engine_mode;
-        *self.paused.lock().unwrap_or_else(|e| e.into_inner()) = false;
+        *self
+            .engine_mode
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = profile.engine_mode;
+        *self.paused.lock().unwrap_or_else(PoisonError::into_inner) = false;
 
         let initial_workers: Vec<WorkerSnapshot> = (0..profile.concurrency)
             .map(|id| WorkerSnapshot {
@@ -128,7 +137,7 @@ impl TabloomEngine {
                 proxy_used: None,
             })
             .collect();
-        *self.workers.lock().unwrap_or_else(|e| e.into_inner()) = initial_workers;
+        *self.workers.lock().unwrap_or_else(PoisonError::into_inner) = initial_workers;
 
         let (control_tx, control_rx) = watch::channel(ControlSignal::Run);
         let shared_profile = Arc::new(profile);
@@ -170,11 +179,6 @@ impl TabloomEngine {
                 let mut successes: u64 = 0;
 
                 loop {
-                    if prof.iterations > 0 && cycle >= prof.iterations {
-                        set_worker_status(&workers_ref, worker_id, WorkerStatus::Completed);
-                        break;
-                    }
-
                     // Check control signal (pause / stop)
                     let sig = *rx.borrow();
                     if sig == ControlSignal::Stop {
@@ -234,7 +238,8 @@ impl TabloomEngine {
                             successes += 1;
                             total_latency_ms += elapsed_ms;
                             let avg = total_latency_ms / successes as f64;
-                            let mut guard = workers_ref.lock().unwrap_or_else(|e| e.into_inner());
+                            let mut guard =
+                                workers_ref.lock().unwrap_or_else(PoisonError::into_inner);
                             if let Some(w) = guard.get_mut(worker_id) {
                                 w.url = target_url.clone();
                                 w.cycle = cycle;
@@ -249,7 +254,8 @@ impl TabloomEngine {
                                 Some(worker_id),
                                 format!("Cycle {cycle} failed on {target_url}: {err}"),
                             );
-                            let mut guard = workers_ref.lock().unwrap_or_else(|e| e.into_inner());
+                            let mut guard =
+                                workers_ref.lock().unwrap_or_else(PoisonError::into_inner);
                             if let Some(w) = guard.get_mut(worker_id) {
                                 w.url = target_url.clone();
                                 w.cycle = cycle;
@@ -290,19 +296,25 @@ impl TabloomEngine {
     }
 
     pub fn pause(&self) -> Result<()> {
-        let guard = self.active_run.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = self
+            .active_run
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let run = guard.as_ref().ok_or(TabloomError::NotRunning)?;
         let _ = run.control_tx.send(ControlSignal::Pause);
-        *self.paused.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        *self.paused.lock().unwrap_or_else(PoisonError::into_inner) = true;
         self.logs.push(LogLevel::Info, None, "Engine paused");
         Ok(())
     }
 
     pub fn resume(&self) -> Result<()> {
-        let guard = self.active_run.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = self
+            .active_run
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         let run = guard.as_ref().ok_or(TabloomError::NotRunning)?;
         let _ = run.control_tx.send(ControlSignal::Run);
-        *self.paused.lock().unwrap_or_else(|e| e.into_inner()) = false;
+        *self.paused.lock().unwrap_or_else(PoisonError::into_inner) = false;
         self.logs.push(LogLevel::Info, None, "Engine resumed");
         Ok(())
     }
@@ -310,18 +322,21 @@ impl TabloomEngine {
     /// Immediate emergency stop: signals all workers and aborts remaining tasks cleanly.
     pub async fn stop(&self) -> Result<()> {
         let active = {
-            let mut guard = self.active_run.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = self
+                .active_run
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             guard.take()
         };
         let run = active.ok_or(TabloomError::NotRunning)?;
         let _ = run.control_tx.send(ControlSignal::Stop);
-        *self.paused.lock().unwrap_or_else(|e| e.into_inner()) = false;
+        *self.paused.lock().unwrap_or_else(PoisonError::into_inner) = false;
         for h in run.handles {
             h.abort();
             let _ = h.await;
         }
         {
-            let mut wguard = self.workers.lock().unwrap_or_else(|e| e.into_inner());
+            let mut wguard = self.workers.lock().unwrap_or_else(PoisonError::into_inner);
             for w in wguard.iter_mut() {
                 if matches!(w.status, WorkerStatus::Running | WorkerStatus::Paused) {
                     w.status = WorkerStatus::Stopped;
@@ -336,7 +351,10 @@ impl TabloomEngine {
     /// Wait for all finite-iteration workers to complete naturally.
     pub async fn wait_for_completion(&self) {
         let handles = {
-            let mut guard = self.active_run.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = self
+                .active_run
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             guard.take().map(|r| r.handles).unwrap_or_default()
         };
         for h in handles {
@@ -348,7 +366,7 @@ impl TabloomEngine {
         let workers = self
             .workers
             .lock()
-            .unwrap_or_else(|e| e.into_inner())
+            .unwrap_or_else(PoisonError::into_inner)
             .clone();
         let active_workers = workers
             .iter()
@@ -358,8 +376,11 @@ impl TabloomEngine {
         let total_errors = workers.iter().map(|w| w.errors).sum();
         EngineSnapshot {
             running: self.is_running(),
-            paused: *self.paused.lock().unwrap_or_else(|e| e.into_inner()),
-            engine_mode: *self.engine_mode.lock().unwrap_or_else(|e| e.into_inner()),
+            paused: *self.paused.lock().unwrap_or_else(PoisonError::into_inner),
+            engine_mode: *self
+                .engine_mode
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner),
             total_workers: workers.len(),
             active_workers,
             completed_cycles,
@@ -374,7 +395,7 @@ fn set_worker_status(
     worker_id: usize,
     status: WorkerStatus,
 ) {
-    let mut guard = workers.lock().unwrap_or_else(|e| e.into_inner());
+    let mut guard = workers.lock().unwrap_or_else(PoisonError::into_inner);
     if let Some(w) = guard.get_mut(worker_id) {
         w.status = status;
     }
@@ -397,14 +418,17 @@ async fn execute_http_cycle(
             .build()
             .map_err(|e| TabloomError::Network(e.to_string()))?;
         &owned_client
-    } else if let Some(c) = shared_client {
-        c
     } else {
-        owned_client = reqwest::Client::builder()
-            .timeout(Duration::from_millis(timeout_ms))
-            .build()
-            .map_err(|e| TabloomError::Network(e.to_string()))?;
-        &owned_client
+        match shared_client {
+            Some(c) => c,
+            None => {
+                owned_client = reqwest::Client::builder()
+                    .timeout(Duration::from_millis(timeout_ms))
+                    .build()
+                    .map_err(|e| TabloomError::Network(e.to_string()))?;
+                &owned_client
+            }
+        }
     };
 
     let mut req = client.get(url);
@@ -416,4 +440,31 @@ async fn execute_http_cycle(
         .await
         .map_err(|e| TabloomError::Network(e.to_string()))?;
     Ok(Some(resp.status().as_u16()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_set_worker_status_out_of_bounds_is_noop() {
+        let workers = Arc::new(Mutex::new(Vec::new()));
+        set_worker_status(&workers, 99, WorkerStatus::Stopped);
+        assert!(workers.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_execute_http_cycle_fallback_and_bad_proxy() {
+        // Invalid proxy string triggers InvalidProxy error
+        let err = execute_http_cycle(None, "http://127.0.0.1:1", None, Some("://bad-proxy"), 200)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, TabloomError::InvalidProxy(_, _)));
+
+        // None shared_client + None proxy exercises fallback client builder
+        let err2 = execute_http_cycle(None, "http://127.0.0.1:1", None, None, 200)
+            .await
+            .unwrap_err();
+        assert!(matches!(err2, TabloomError::Network(_)));
+    }
 }
