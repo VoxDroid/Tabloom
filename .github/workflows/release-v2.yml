@@ -79,6 +79,7 @@ jobs:
           "$SDKMANAGER" "platform-tools" "platforms;android-34" "build-tools;34.0.0" "ndk;26.3.11579264"
           echo "ANDROID_HOME=$ANDROID_SDK" >> "$GITHUB_ENV"
           echo "NDK_HOME=$ANDROID_SDK/ndk/26.3.11579264" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$ANDROID_SDK/ndk/26.3.11579264" >> "$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-linux-android
@@ -86,9 +87,9 @@ jobs:
       - run: npm run build
       - name: Initialize & Build Android APK
         run: |
-          npx tauri android init --ci
+          npx --yes @tauri-apps/cli@2 android init --ci
           cp -r src-tauri/icons/android/* src-tauri/gen/android/app/src/main/res/ || true
-          npx tauri android build --apk --target aarch64
+          npx --yes @tauri-apps/cli@2 android build --apk --target aarch64
       - name: Upload Android APK Artifact
         uses: actions/upload-artifact@v4
         with:
