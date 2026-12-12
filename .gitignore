@@ -39,7 +39,7 @@ dist/
 downloads/
 eggs/
 .eggs/
-lib/
+/lib/
 lib64/
 parts/
 sdist/
@@ -68,3 +68,10 @@ logs/
 
 # Briefcase
 /.briefcase
+# Tauri / Svelte v2
+node_modules/
+dist/
+target/
+src-tauri/target/
+.svelte-kit/
+coverage/

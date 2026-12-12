@@ -1,0 +1,558 @@
+use serde::{Deserialize, Serialize};
+use url::Url;
+
+use crate::error::{Result, TabloomError};
+
+/// Execution engine tier for Tabloom v2.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EngineMode {
+    /// Pure Rust async HTTP engine (reqwest + tokio): 1,000+ concurrent workers.
+    HttpTurbo,
+    /// Pooled WebSocket CDP multiplexing isolated BrowserContexts: 100+ concurrent tabs.
+    #[default]
+    PooledCdp,
+    /// Classic 1-browser-per-instance or remote CDP attach mode.
+    DedicatedWindow,
+}
+
+/// All 6 legacy themes preserved and upgraded as Cel-Shaded Studio Instrument palettes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemeId {
+    #[default]
+    DarkNavy,
+    LightBlue,
+    DarkGreen,
+    LightGreen,
+    SoftPink,
+    SoftLavender,
+}
+
+impl ThemeId {
+    /// Map legacy v1 numeric combo index (0..=5) to ThemeId.
+    pub fn from_legacy_index(idx: i64) -> Self {
+        match idx {
+            1 => Self::LightBlue,
+            2 => Self::DarkGreen,
+            3 => Self::LightGreen,
+            4 => Self::SoftPink,
+            5 => Self::SoftLavender,
+            _ => Self::DarkNavy,
+        }
+    }
+}
+
+/// All 5 legacy interface languages preserved.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Language {
+    #[default]
+    En,
+    Ja,
+    Ko,
+    Zh,
+    Fil,
+}
+
+impl Language {
+    /// Map legacy v1 numeric combo index (0..=4) to Language.
+    pub fn from_legacy_index(idx: i64) -> Self {
+        match idx {
+            1 => Self::Ja,
+            2 => Self::Ko,
+            3 => Self::Zh,
+            4 => Self::Fil,
+            _ => Self::En,
+        }
+    }
+}
+
+/// Strategy for assigning proxies from a proxy pool across concurrent workers.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProxyRotation {
+    #[default]
+    RoundRobin,
+    StickyPerWorker,
+    Random,
+}
+
+/// Proxy pool configuration supporting single legacy proxy or multi-proxy rotation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProxyPoolConfig {
+    pub enabled: bool,
+    pub rotation: ProxyRotation,
+    pub proxies: Vec<String>,
+}
+
+impl Default for ProxyPoolConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            rotation: ProxyRotation::RoundRobin,
+            proxies: Vec::new(),
+        }
+    }
+}
+
+/// CDP resource blocking switches to cut per-tab RAM & bandwidth by 60-80%.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResourceBlockConfig {
+    pub block_images: bool,
+    pub block_media: bool,
+    pub block_fonts: bool,
+    pub block_stylesheets: bool,
+    pub block_trackers: bool,
+    pub custom_patterns: Vec<String>,
+}
+
+impl Default for ResourceBlockConfig {
+    fn default() -> Self {
+        Self {
+            block_images: true,
+            block_media: true,
+            block_fonts: true,
+            block_stylesheets: false,
+            block_trackers: true,
+            custom_patterns: Vec::new(),
+        }
+    }
+}
+
+impl ResourceBlockConfig {
+    /// Compile active resource block toggles into CDP `Network.setBlockedURLs` wildcard patterns.
+    pub fn to_cdp_patterns(&self) -> Vec<String> {
+        let mut patterns = Vec::new();
+        if self.block_images {
+            patterns.extend(
+                [
+                    "*.png", "*.jpg", "*.jpeg", "*.gif", "*.webp", "*.svg", "*.ico",
+                ]
+                .into_iter()
+                .map(String::from),
+            );
+        }
+        if self.block_media {
+            patterns.extend(
+                ["*.mp4", "*.webm", "*.mp3", "*.wav", "*.ogg", "*.m3u8"]
+                    .into_iter()
+                    .map(String::from),
+            );
+        }
+        if self.block_fonts {
+            patterns.extend(
+                ["*.woff", "*.woff2", "*.ttf", "*.otf", "*.eot"]
+                    .into_iter()
+                    .map(String::from),
+            );
+        }
+        if self.block_stylesheets {
+            patterns.push("*.css".to_string());
+        }
+        if self.block_trackers {
+            patterns.extend(
+                [
+                    "*google-analytics.com*",
+                    "*googletagmanager.com*",
+                    "*doubleclick.net*",
+                    "*facebook.net*",
+                ]
+                .into_iter()
+                .map(String::from),
+            );
+        }
+        for pat in &self.custom_patterns {
+            let trimmed = pat.trim();
+            if !trimmed.is_empty() {
+                patterns.push(trimmed.to_string());
+            }
+        }
+        patterns
+    }
+}
+
+/// All 9 legacy Chrome flags preserved + custom CLI arguments.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrowserFlags {
+    pub headless: bool,
+    pub disable_gpu: bool,
+    pub incognito: bool,
+    pub disable_extensions: bool,
+    pub start_maximized: bool,
+    pub disable_notifications: bool,
+    pub disable_web_security: bool,
+    pub no_sandbox: bool,
+    pub disable_dev_shm: bool,
+    pub extra_args: Vec<String>,
+}
+
+impl Default for BrowserFlags {
+    fn default() -> Self {
+        Self {
+            headless: true,
+            disable_gpu: true,
+            incognito: true,
+            disable_extensions: true,
+            start_maximized: false,
+            disable_notifications: true,
+            disable_web_security: false,
+            no_sandbox: false,
+            disable_dev_shm: true,
+            extra_args: Vec::new(),
+        }
+    }
+}
+
+impl BrowserFlags {
+    /// Convert flags into Chromium CLI arguments.
+    pub fn to_cli_args(&self) -> Vec<String> {
+        let mut args = Vec::new();
+        if self.headless {
+            args.push("--headless=new".to_string());
+        }
+        if self.disable_gpu {
+            args.push("--disable-gpu".to_string());
+        }
+        if self.incognito {
+            args.push("--incognito".to_string());
+        }
+        if self.disable_extensions {
+            args.push("--disable-extensions".to_string());
+        }
+        if self.start_maximized {
+            args.push("--start-maximized".to_string());
+        }
+        if self.disable_notifications {
+            args.push("--disable-notifications".to_string());
+        }
+        if self.disable_web_security {
+            args.push("--disable-web-security".to_string());
+        }
+        if self.no_sandbox {
+            args.push("--no-sandbox".to_string());
+        }
+        if self.disable_dev_shm {
+            args.push("--disable-dev-shm-usage".to_string());
+        }
+        for extra in &self.extra_args {
+            let trimmed = extra.trim();
+            if !trimmed.is_empty() {
+                args.push(trimmed.to_string());
+            }
+        }
+        args
+    }
+}
+
+/// Timing & humanized jitter controls per worker cycle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TimingConfig {
+    pub interval_ms: u64,
+    pub jitter_ms: u64,
+    pub timeout_ms: u64,
+}
+
+impl Default for TimingConfig {
+    fn default() -> Self {
+        Self {
+            interval_ms: 1000,
+            jitter_ms: 0,
+            timeout_ms: 10_000,
+        }
+    }
+}
+
+impl TimingConfig {
+    /// Compute deterministic jittered delay for a given worker & cycle seed.
+    pub fn effective_delay_ms(&self, worker_id: usize, cycle: u64) -> u64 {
+        if self.jitter_ms == 0 {
+            return self.interval_ms;
+        }
+        // Lightweight deterministic LCG-style spread across [interval - jitter, interval + jitter]
+        let mix = ((worker_id as u64).wrapping_mul(6364136223846793005))
+            .wrapping_add(cycle.wrapping_mul(1442695040888963407));
+        let span = self.jitter_ms.saturating_mul(2).saturating_add(1);
+        let offset = mix % span;
+        self.interval_ms
+            .saturating_sub(self.jitter_ms)
+            .saturating_add(offset)
+    }
+}
+
+/// No-code lightweight action recipe step for CDP mode.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ActionStep {
+    WaitMs { ms: u64 },
+    ScrollY { pixels: i32 },
+    ClickSelector { selector: String },
+    AssertText { text: String },
+}
+
+/// Smart auto-throttling guardrails to prevent OOM/CPU starvation at 100x+ concurrency.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct GuardrailConfig {
+    pub auto_throttle: bool,
+    pub max_ram_percent: f32,
+    pub max_cpu_percent: f32,
+}
+
+impl Default for GuardrailConfig {
+    fn default() -> Self {
+        Self {
+            auto_throttle: true,
+            max_ram_percent: 85.0,
+            max_cpu_percent: 90.0,
+        }
+    }
+}
+
+/// A saved job profile supporting multi-URL queues and up to 10,000 concurrent workers.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct JobProfile {
+    pub id: String,
+    pub name: String,
+    pub urls: Vec<String>,
+    /// 0 means infinite cycles until stopped.
+    pub iterations: u64,
+    /// Number of concurrent workers (1..=10_000).
+    pub concurrency: usize,
+    pub engine_mode: EngineMode,
+    pub cdp_endpoint: Option<String>,
+    pub timing: TimingConfig,
+    pub user_agents: Vec<String>,
+    pub proxy_pool: ProxyPoolConfig,
+    pub resource_block: ResourceBlockConfig,
+    pub browser_flags: BrowserFlags,
+    pub recipe: Vec<ActionStep>,
+}
+
+impl Default for JobProfile {
+    fn default() -> Self {
+        Self {
+            id: "default".to_string(),
+            name: "Default Studio Deck".to_string(),
+            urls: vec!["https://example.com".to_string()],
+            iterations: 0,
+            concurrency: 10,
+            engine_mode: EngineMode::HttpTurbo,
+            cdp_endpoint: None,
+            timing: TimingConfig::default(),
+            user_agents: Vec::new(),
+            proxy_pool: ProxyPoolConfig::default(),
+            resource_block: ResourceBlockConfig::default(),
+            browser_flags: BrowserFlags::default(),
+            recipe: Vec::new(),
+        }
+    }
+}
+
+impl JobProfile {
+    /// Validate profile constraints before launching workers.
+    pub fn validate(&self) -> Result<()> {
+        if self.urls.is_empty() {
+            return Err(TabloomError::InvalidConfig(
+                "at least one target URL is required".to_string(),
+            ));
+        }
+        for raw in &self.urls {
+            let parsed = Url::parse(raw)
+                .map_err(|e| TabloomError::InvalidUrl(raw.clone(), e.to_string()))?;
+            if parsed.scheme() != "http" && parsed.scheme() != "https" {
+                return Err(TabloomError::InvalidUrl(
+                    raw.clone(),
+                    "only http and https URLs are supported".to_string(),
+                ));
+            }
+        }
+        if self.concurrency == 0 || self.concurrency > 10_000 {
+            return Err(TabloomError::InvalidConfig(
+                "concurrency must be between 1 and 10000".to_string(),
+            ));
+        }
+        if self.timing.timeout_ms == 0 {
+            return Err(TabloomError::InvalidConfig(
+                "timeout_ms must be greater than 0".to_string(),
+            ));
+        }
+        if matches!(
+            self.engine_mode,
+            EngineMode::PooledCdp | EngineMode::DedicatedWindow
+        ) {
+            if let Some(ep) = &self.cdp_endpoint {
+                let parsed = Url::parse(ep)
+                    .map_err(|e| TabloomError::InvalidUrl(ep.clone(), e.to_string()))?;
+                if parsed.scheme() != "ws" && parsed.scheme() != "wss" {
+                    return Err(TabloomError::InvalidUrl(
+                        ep.clone(),
+                        "CDP endpoint must use ws:// or wss://".to_string(),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Pick the URL assigned to a worker & cycle (round-robin across multi-URL queues).
+    pub fn url_for(&self, worker_id: usize, cycle: u64) -> &str {
+        let idx = (worker_id + cycle as usize) % self.urls.len();
+        &self.urls[idx]
+    }
+
+    /// Pick an optional User-Agent string for a worker (round-robin if multiple configured).
+    pub fn user_agent_for(&self, worker_id: usize) -> Option<&str> {
+        if self.user_agents.is_empty() {
+            None
+        } else {
+            let ua = self.user_agents[worker_id % self.user_agents.len()].trim();
+            if ua.is_empty() {
+                None
+            } else {
+                Some(ua)
+            }
+        }
+    }
+}
+
+/// Complete Tabloom v2 application settings (compatible with JSON import/export & v1 migration).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AppSettings {
+    pub theme: ThemeId,
+    pub language: Language,
+    pub font_size: u16,
+    pub autostart: bool,
+    pub lock_window_size: bool,
+    pub guardrails: GuardrailConfig,
+    pub active_profile_id: String,
+    pub profiles: Vec<JobProfile>,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            theme: ThemeId::DarkNavy,
+            language: Language::En,
+            font_size: 13,
+            autostart: false,
+            lock_window_size: false,
+            guardrails: GuardrailConfig::default(),
+            active_profile_id: "default".to_string(),
+            profiles: vec![JobProfile::default()],
+        }
+    }
+}
+
+impl AppSettings {
+    pub fn to_json(&self) -> Result<String> {
+        serde_json::to_string_pretty(self).map_err(|e| TabloomError::Serialization(e.to_string()))
+    }
+
+    pub fn from_json(raw: &str) -> Result<Self> {
+        let settings: Self =
+            serde_json::from_str(raw).map_err(|e| TabloomError::Serialization(e.to_string()))?;
+        if settings.profiles.is_empty() {
+            return Err(TabloomError::InvalidConfig(
+                "settings must include at least one profile".to_string(),
+            ));
+        }
+        Ok(settings)
+    }
+
+    /// Migrate a legacy Advanced Tab Manager v1 exported JSON settings file into Tabloom v2.
+    pub fn from_legacy_v1_json(raw: &str) -> Result<Self> {
+        let val: serde_json::Value =
+            serde_json::from_str(raw).map_err(|e| TabloomError::Serialization(e.to_string()))?;
+        let obj = val.as_object().ok_or_else(|| {
+            TabloomError::InvalidConfig("legacy settings must be a JSON object".to_string())
+        })?;
+
+        let get_bool = |k: &str, def: bool| -> bool {
+            obj.get(k)
+                .and_then(|v| {
+                    v.as_bool()
+                        .or_else(|| v.as_str().map(|s| s.eq_ignore_ascii_case("true")))
+                })
+                .unwrap_or(def)
+        };
+        let get_u64 = |k: &str, def: u64| -> u64 {
+            obj.get(k)
+                .and_then(|v| {
+                    v.as_u64()
+                        .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+                })
+                .unwrap_or(def)
+        };
+        let get_str = |k: &str, def: &str| -> String {
+            obj.get(k)
+                .and_then(|v| v.as_str())
+                .unwrap_or(def)
+                .to_string()
+        };
+
+        let url = get_str("url", "https://example.com");
+        let iterations = get_u64("iterations", 0);
+        let interval_sec = get_u64("interval", 1);
+        let instances = (get_u64("instances", 1) as usize).clamp(1, 10_000);
+        let theme = ThemeId::from_legacy_index(get_u64("theme", 0) as i64);
+        let language = Language::from_legacy_index(get_u64("language", 0) as i64);
+        let font_size = (get_u64("font_size", 12) as u16).clamp(10, 24);
+        let ua = get_str("user_agent", "");
+        let use_proxy = get_bool("use_proxy", false);
+        let proxy_addr = get_str("proxy_address", "");
+
+        let profile = JobProfile {
+            id: "migrated-v1".to_string(),
+            name: "Migrated v1 Profile".to_string(),
+            urls: vec![url],
+            iterations,
+            concurrency: instances,
+            engine_mode: EngineMode::PooledCdp,
+            cdp_endpoint: None,
+            timing: TimingConfig {
+                interval_ms: interval_sec.saturating_mul(1000),
+                jitter_ms: 0,
+                timeout_ms: 10_000,
+            },
+            user_agents: if ua.trim().is_empty() {
+                Vec::new()
+            } else {
+                vec![ua]
+            },
+            proxy_pool: ProxyPoolConfig {
+                enabled: use_proxy && !proxy_addr.trim().is_empty(),
+                rotation: ProxyRotation::RoundRobin,
+                proxies: if proxy_addr.trim().is_empty() {
+                    Vec::new()
+                } else {
+                    vec![proxy_addr]
+                },
+            },
+            resource_block: ResourceBlockConfig::default(),
+            browser_flags: BrowserFlags {
+                headless: get_bool("headless", false),
+                disable_gpu: get_bool("disable_gpu", false),
+                incognito: get_bool("incognito", false),
+                disable_extensions: get_bool("disable_extensions", false),
+                start_maximized: get_bool("start_maximized", false),
+                disable_notifications: get_bool("disable_notifications", false),
+                disable_web_security: get_bool("disable_web_security", false),
+                no_sandbox: get_bool("no_sandbox", false),
+                disable_dev_shm: get_bool("disable_dev_shm", false),
+                extra_args: Vec::new(),
+            },
+            recipe: Vec::new(),
+        };
+
+        Ok(Self {
+            theme,
+            language,
+            font_size,
+            autostart: get_bool("autostart", false),
+            lock_window_size: get_bool("lock_window_size", true),
+            guardrails: GuardrailConfig::default(),
+            active_profile_id: "migrated-v1".to_string(),
+            profiles: vec![profile],
+        })
+    }
+}
