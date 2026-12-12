@@ -20,7 +20,7 @@ pub async fn run_cli(args: &[String]) -> Result<String, String> {
     match args[1].as_str() {
         "info" => {
             let caps = capabilities_for(detect_platform());
-            serde_json::to_string_pretty(&caps).map_err(|e| e.to_string())
+            Ok(serde_json::to_string_pretty(&caps).expect("PlatformCapabilities is serializable"))
         }
         "run" => {
             let mut url = String::new();
@@ -73,7 +73,7 @@ pub async fn run_cli(args: &[String]) -> Result<String, String> {
             engine.start(profile).map_err(|e| e.to_string())?;
             engine.wait_for_completion().await;
             let snap = engine.snapshot();
-            serde_json::to_string_pretty(&snap).map_err(|e| e.to_string())
+            Ok(serde_json::to_string_pretty(&snap).expect("EngineSnapshot is serializable"))
         }
         "run-profile" => {
             let path = args
@@ -90,7 +90,7 @@ pub async fn run_cli(args: &[String]) -> Result<String, String> {
             engine.start(profile).map_err(|e| e.to_string())?;
             engine.wait_for_completion().await;
             let snap = engine.snapshot();
-            serde_json::to_string_pretty(&snap).map_err(|e| e.to_string())
+            Ok(serde_json::to_string_pretty(&snap).expect("EngineSnapshot is serializable"))
         }
         cmd => Err(format!("unknown command: {cmd}")),
     }
@@ -117,11 +117,12 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
-    async fn mock_http() -> String {
+    async fn mock_http(max_requests: usize) -> (String, tokio::task::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            while let Ok((mut s, _)) = listener.accept().await {
+        let handle = tokio::spawn(async move {
+            for _ in 0..max_requests {
+                let (mut s, _) = listener.accept().await.unwrap();
                 tokio::spawn(async move {
                     let mut buf = [0u8; 512];
                     let _ = s.read(&mut buf).await;
@@ -133,7 +134,7 @@ mod tests {
                 });
             }
         });
-        format!("http://{addr}/")
+        (format!("http://{addr}/"), handle)
     }
 
     #[tokio::test]
@@ -146,7 +147,7 @@ mod tests {
             .unwrap();
         assert!(info.contains("supports_http_turbo"));
 
-        let url = mock_http().await;
+        let (url, server_handle) = mock_http(8).await;
         let run_out = run_cli(&[
             "tabloom-cli".into(),
             "run".into(),
@@ -180,6 +181,7 @@ mod tests {
         .unwrap();
         assert!(prof_out.contains("\"completed_cycles\": 3"));
         let _ = std::fs::remove_file(&tmp);
+        server_handle.await.unwrap();
 
         // Error branches
         assert!(run_cli(&["tabloom-cli".into(), "unknown".into()])
@@ -227,6 +229,20 @@ mod tests {
         ])
         .await
         .is_err());
+
+        // Invalid JSON profile file
+        let tmp_invalid_json = std::env::temp_dir().join("tabloom_cli_invalid_json.json");
+        std::fs::write(&tmp_invalid_json, "{not-valid-json").unwrap();
+        assert!(run_cli(&[
+            "tabloom-cli".into(),
+            "run-profile".into(),
+            tmp_invalid_json.to_string_lossy().to_string()
+        ])
+        .await
+        .is_err());
+        let _ = std::fs::remove_file(&tmp_invalid_json);
+
+        // Missing active profile ID
         let tmp_bad = std::env::temp_dir().join("tabloom_cli_missing_active.json");
         let s_bad = AppSettings {
             active_profile_id: "missing-id".into(),
@@ -241,5 +257,19 @@ mod tests {
         .await
         .is_err());
         let _ = std::fs::remove_file(&tmp_bad);
+
+        // Valid JSON but invalid active profile (empty URLs -> engine.start fails)
+        let tmp_invalid_prof = std::env::temp_dir().join("tabloom_cli_invalid_prof.json");
+        let mut s_invalid_prof = AppSettings::default();
+        s_invalid_prof.profiles[0].urls.clear();
+        std::fs::write(&tmp_invalid_prof, s_invalid_prof.to_json().unwrap()).unwrap();
+        assert!(run_cli(&[
+            "tabloom-cli".into(),
+            "run-profile".into(),
+            tmp_invalid_prof.to_string_lossy().to_string()
+        ])
+        .await
+        .is_err());
+        let _ = std::fs::remove_file(&tmp_invalid_prof);
     }
 }
