@@ -6,11 +6,10 @@ The security of **Tabloom** is a top priority. This document outlines supported 
 
 | Version | Status |
 | :--- | :--- |
-| `v2.x` (`v2.0.0-beta.1`+) | ✅ Actively supported |
-| `v1.4.0` (Legacy Python) | ⚠️ Critical security fixes only |
-| `< v1.4.0` | ❌ Unsupported — please upgrade |
+| `v2.x` (`v2.0.0-beta.1`+, Latest) | ✅ Actively supported |
+| `v1.x` (Legacy Advanced Tab Manager) | ❌ Retired — removed from Releases; please upgrade to v2 |
 
-Check the [Releases](https://github.com/VoxDroid/Tabloom/releases) page for the latest version.
+Download the latest release from [GitHub Releases](https://github.com/VoxDroid/Tabloom/releases/latest).
 
 ## Reporting a Vulnerability
 
@@ -33,7 +32,7 @@ For non-sensitive security hardening suggestions, you may also use the **Securit
 - **Tauri v2 Capability Scoping**: Frontend-to-backend permissions are explicitly declared in `src-tauri/capabilities/default.json`.
 - **Resource Guardrails**: Built-in `sysinfo` CPU/RAM guardrails prevent runaway worker exhaustion.
 - **No Credential Storage in Logs**: Ring-buffer logs avoid leaking sensitive credentials; users should still review exported logs before sharing them publicly.
-- **Least Privilege**: Avoid running Tabloom or remote Chromium CDP endpoints exposed to untrusted public networks without authentication or SSH tunneling.
+- **Least Privilege**: Avoid exposing remote Chromium CDP endpoints to untrusted public networks without authentication or SSH tunneling.
 
 ---
 
