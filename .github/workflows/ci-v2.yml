@@ -1,0 +1,56 @@
+name: Tabloom v2 CI
+
+on:
+  push:
+    branches: [ v2-tauri-revamp ]
+  pull_request:
+    branches: [ v2-tauri-revamp, main ]
+
+jobs:
+  verify-assets:
+    name: Verify Blender Studio Assets
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify generated icons and dimensions
+        run: |
+          python3 - << 'EOF'
+          import os
+          from PIL import Image
+
+          required_tauri = [
+              "src-tauri/icons/icon.png",
+              "src-tauri/icons/32x32.png",
+              "src-tauri/icons/128x128.png",
+              "src-tauri/icons/128x128@2x.png",
+              "src-tauri/icons/icon.ico",
+              "src-tauri/icons/android/mipmap-xxxhdpi/ic_launcher.png",
+          ]
+          required_ui = [
+              "tabloom_logo.png",
+              "icon_deck.png",
+              "icon_profiles.png",
+              "icon_engine.png",
+              "icon_telemetry.png",
+              "icon_logs.png",
+              "icon_settings.png",
+              "icon_about.png",
+              "icon_play.png",
+              "icon_stop.png",
+              "icon_pause.png",
+              "icon_turbo.png",
+              "icon_cdp.png",
+              "icon_proxy.png",
+              "icon_platform.png",
+          ]
+          for p in required_tauri:
+              assert os.path.isfile(p), f"Missing {p}"
+          img = Image.open("src-tauri/icons/icon.png")
+          assert img.size == (1024, 1024), f"Expected 1024x1024, got {img.size}"
+          for name in required_ui:
+              p = os.path.join("src/lib/assets/icons", name)
+              assert os.path.isfile(p), f"Missing {p}"
+              im = Image.open(p)
+              assert im.mode == "RGBA", f"{p} must be RGBA"
+          print(f"Verified {len(required_tauri)} Tauri/Android assets and {len(required_ui)} Blender UI icons.")
+          EOF
