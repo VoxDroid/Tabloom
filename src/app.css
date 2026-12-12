@@ -528,7 +528,10 @@ body {
 @media (max-width: 780px) {
   .studio-shell {
     grid-template-columns: 1fr;
-    padding-bottom: 72px;
+    padding-bottom: calc(80px + env(safe-area-inset-bottom, 0px));
+  }
+  .studio-main {
+    padding: 14px 14px calc(24px + env(safe-area-inset-bottom, 0px));
   }
   .studio-rail {
     position: fixed;
@@ -538,7 +541,7 @@ body {
     z-index: 50;
     border-right: none;
     border-top: var(--border-w) solid var(--ink);
-    padding: 6px;
+    padding: 6px 6px calc(6px + env(safe-area-inset-bottom, 0px));
     flex-direction: row;
     overflow-x: auto;
   }
