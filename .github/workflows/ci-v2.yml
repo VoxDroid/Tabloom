@@ -2,9 +2,9 @@ name: Tabloom v2 CI
 
 on:
   push:
-    branches: [ v2-tauri-revamp ]
+    branches: [ main, v2-tauri-revamp ]
   pull_request:
-    branches: [ v2-tauri-revamp, main ]
+    branches: [ main, v2-tauri-revamp ]
 
 jobs:
   verify-assets:
@@ -62,7 +62,7 @@ jobs:
           EOF
 
   rust-core-and-cli:
-    name: Rust Core & CLI (Fmt, Clippy, 100x Stress Tests, Coverage)
+    name: Rust Core & CLI (Fmt, Clippy, 100x Stress Tests, 100% Coverage)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -74,8 +74,8 @@ jobs:
         run: cargo fmt --all -- --check
       - name: Run clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
-      - name: Run 100x concurrency tests and coverage
-        run: cargo llvm-cov --workspace --summary-only --fail-under-lines 95
+      - name: Run 100x concurrency tests and 100% coverage gate
+        run: cargo llvm-cov --workspace --summary-only --fail-under-lines 100
 
   frontend-svelte:
     name: Svelte 5 Frontend (Check, 100% Coverage, Build)

@@ -47,7 +47,7 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           tagName: ${{ github.event_name == 'push' && github.ref_name || inputs.tag_name }}
-          releaseName: 'Tabloom ${{ github.event_name == 'push' && github.ref_name || inputs.tag_name }}'
+          releaseName: "Tabloom ${{ github.event_name == 'push' && github.ref_name || inputs.tag_name }}"
           releaseBody: |
             ## Tabloom v2 — Cel-Shaded Studio Instrument
             - **100x+ Concurrency**: Rust 3-tier async engine (`HttpTurbo`, `PooledCdp`, `DedicatedWindow`)

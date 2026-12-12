@@ -794,10 +794,43 @@ async fn test_stop_while_paused_and_stop_during_delay() {
         },
         ..JobProfile::default()
     };
-    engine.start(prof).unwrap();
+    engine.start(prof.clone()).unwrap();
     tokio::time::sleep(Duration::from_millis(60)).await;
     engine.pause().unwrap();
     tokio::time::sleep(Duration::from_millis(40)).await;
+    engine.stop().await.unwrap();
+    assert!(!engine.is_running());
+
+    // Stop directly while workers are sleeping in wait_or_stop (no prior pause)
+    engine.start(prof).unwrap();
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    engine.stop().await.unwrap();
+    assert!(!engine.is_running());
+
+    // Zero-delay worker: pause -> resume -> stop exercises check_control_signal Run, Pause->Run, and Stop
+    let fast_prof = JobProfile {
+        urls: vec![url],
+        iterations: 0,
+        concurrency: 8,
+        engine_mode: EngineMode::HttpTurbo,
+        timing: TimingConfig {
+            interval_ms: 0,
+            jitter_ms: 0,
+            timeout_ms: 2_000,
+        },
+        ..JobProfile::default()
+    };
+    engine.start(fast_prof.clone()).unwrap();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    engine.pause().unwrap();
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    engine.resume().unwrap();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    engine.stop().await.unwrap();
+    assert!(!engine.is_running());
+
+    // Immediate stop right after start hits ControlSignal::Stop on initial loop check
+    engine.start(fast_prof).unwrap();
     engine.stop().await.unwrap();
     assert!(!engine.is_running());
 }
@@ -851,4 +884,81 @@ async fn test_cdp_handshake_timeout_and_response_timeout() {
         "unexpected err2: {err2}"
     );
     let _ = stall_resp.await;
+}
+
+#[tokio::test]
+async fn test_cdp_clean_socket_close_and_engine_bad_proxy_and_mid_request_stop() {
+    // 1. Clean WebSocket close frame from server -> triggers `socket closed during ...`
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+        let _ = ws.next().await;
+        let _ = ws.close(None).await;
+    });
+    let err = CdpClient::new(format!("ws://{addr}"), 1_000)
+        .run_isolated_tab_cycle(
+            "https://example.com",
+            None,
+            None,
+            &ResourceBlockConfig::default(),
+            &[],
+        )
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("socket closed during"));
+    server.await.unwrap();
+
+    // 2. Engine start with invalid proxy pool fails fast
+    let engine = TabloomEngine::new(32);
+    let bad_prof = JobProfile {
+        proxy_pool: ProxyPoolConfig {
+            enabled: true,
+            proxies: vec!["ftp://invalid.proxy:8080".into()],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    assert!(engine.start(bad_prof).is_err());
+
+    // 3. Engine stop while worker is mid-request aborts Running worker cleanly
+    let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr2 = listener2.local_addr().unwrap();
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+    let stall = tokio::spawn(async move {
+        let (_s, _) = listener2.accept().await.unwrap();
+        let _ = done_rx.await;
+    });
+    let stall_prof = JobProfile {
+        urls: vec![format!("http://{addr2}/")],
+        concurrency: 1,
+        iterations: 0,
+        engine_mode: EngineMode::HttpTurbo,
+        timing: TimingConfig {
+            interval_ms: 0,
+            jitter_ms: 0,
+            timeout_ms: 5_000,
+        },
+        ..Default::default()
+    };
+    engine.start(stall_prof).unwrap();
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    engine.stop().await.unwrap();
+    assert_eq!(engine.snapshot().workers[0].status, WorkerStatus::Stopped);
+    let _ = done_tx.send(());
+    stall.await.unwrap();
+
+    // 4. On current_thread runtime, start() followed immediately by stop().await guarantees
+    //    workers observe ControlSignal::Stop on their very first check_control_signal call.
+    let immediate_prof = JobProfile {
+        urls: vec!["http://127.0.0.1:1/".into()],
+        concurrency: 2,
+        iterations: 0,
+        engine_mode: EngineMode::HttpTurbo,
+        ..Default::default()
+    };
+    engine.start(immediate_prof).unwrap();
+    engine.stop().await.unwrap();
+    assert_eq!(engine.snapshot().workers[0].status, WorkerStatus::Stopped);
 }

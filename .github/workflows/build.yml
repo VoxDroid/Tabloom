@@ -3,8 +3,7 @@
 name: Build Advanced Tab Manager
 
 on:
-  push:
-    branches: [ main ]
+  workflow_dispatch:
 
 env:
   name: 'AdvancedTabManager' 

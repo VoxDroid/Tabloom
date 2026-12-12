@@ -445,7 +445,7 @@ impl Default for AppSettings {
 
 impl AppSettings {
     pub fn to_json(&self) -> Result<String> {
-        serde_json::to_string_pretty(self).map_err(|e| TabloomError::Serialization(e.to_string()))
+        Ok(serde_json::to_string_pretty(self).expect("AppSettings is always JSON-serializable"))
     }
 
     pub fn from_json(raw: &str) -> Result<Self> {

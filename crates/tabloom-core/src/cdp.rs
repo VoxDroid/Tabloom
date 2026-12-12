@@ -3,11 +3,22 @@ use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
+use tokio::net::TcpStream;
 use tokio::time::timeout;
-use tokio_tungstenite::{connect_async, tungstenite::Message};
+use tokio_tungstenite::{connect_async, tungstenite::Message, MaybeTlsStream, WebSocketStream};
 
 use crate::config::{ActionStep, ResourceBlockConfig};
 use crate::error::{Result, TabloomError};
+
+async fn send_cdp_text(
+    ws: &mut WebSocketStream<MaybeTlsStream<TcpStream>>,
+    method: &str,
+    payload: String,
+) -> Result<()> {
+    ws.send(Message::Text(payload.into()))
+        .await
+        .map_err(|e| TabloomError::Cdp(format!("send failed on {method}: {e}")))
+}
 
 /// Lightweight async Chrome DevTools Protocol (CDP) session client over WebSocket.
 /// Multiplexes isolated BrowserContexts (`Target.createBrowserContext`) without ChromeDriver.
@@ -61,9 +72,7 @@ impl CdpClient {
                 if let Some(sid) = session_id {
                     payload["sessionId"] = json!(sid);
                 }
-                ws.send(Message::Text(payload.to_string().into()))
-                    .await
-                    .map_err(|e| TabloomError::Cdp(format!("send failed on {method}: {e}")))?;
+                send_cdp_text(&mut ws, method, payload.to_string()).await?;
 
                 loop {
                     let frame = timeout(self.timeout_dur, ws.next())
@@ -209,5 +218,57 @@ impl CdpClient {
         .await;
         let _ = ws.close(None).await;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::TcpListener;
+    use tokio_tungstenite::accept_async;
+
+    #[tokio::test]
+    async fn test_cdp_send_failure_and_clean_socket_close() {
+        // 1. Clean close frame from server -> triggers `socket closed during ...`
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = accept_async(stream).await.unwrap();
+            let _ = ws.next().await;
+            let _ = ws.close(None).await;
+        });
+
+        let client = CdpClient::new(format!("ws://{addr}"), 1_000);
+        let err = client
+            .run_isolated_tab_cycle(
+                "https://example.com",
+                None,
+                None,
+                &ResourceBlockConfig::default(),
+                &[],
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("socket closed during"));
+        server.await.unwrap();
+
+        // 2. Sending on an already-closed WebSocket -> triggers `send failed on ...`
+        let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        let server2 = tokio::spawn(async move {
+            let (stream, _) = listener2.accept().await.unwrap();
+            let mut ws = accept_async(stream).await.unwrap();
+            let _ = ws.next().await;
+        });
+        let (mut ws, _) = connect_async(format!("ws://{addr2}")).await.unwrap();
+        let _ = ws.close(None).await;
+        let send_err = send_cdp_text(&mut ws, "Page.navigate", "{}".to_string())
+            .await
+            .unwrap_err();
+        assert!(send_err
+            .to_string()
+            .contains("send failed on Page.navigate"));
+        server2.await.unwrap();
     }
 }
