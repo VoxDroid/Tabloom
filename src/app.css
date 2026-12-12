@@ -5,7 +5,7 @@
 
 :root {
   --studio-font-size: 13px;
-  --ink: #0e1320;
+  --ink: #18162b;
   --border-w: 2.5px;
   --shadow-panel: 4px 4px 0 var(--ink);
   --shadow-btn: 3px 3px 0 var(--ink);
@@ -16,21 +16,21 @@
   --font-mono: "JetBrains Mono", "Fira Code", ui-monospace, monospace;
 }
 
-/* 1. Dark Navy (Default Studio Instrument) */
+/* 1. Dark Navy — Midnight Iris & Sakura Cream (Default Studio Instrument) */
 :root[data-theme="dark_navy"] {
-  --bg: #131b2c;
-  --grid-dot: rgba(148, 163, 184, 0.16);
-  --surface: #1d273d;
-  --surface-raised: #263452;
-  --surface-inset: #0f1624;
-  --text: #f1f5f9;
-  --text-muted: #94a3b8;
-  --accent: #38bdf8;
-  --accent-ink: #0b1220;
-  --accent-alt: #fbbf24;
-  --ok: #34d399;
-  --warn: #fbbf24;
-  --danger: #fb7185;
+  --bg: #1b1930;
+  --grid-dot: rgba(182, 155, 255, 0.16);
+  --surface: #23213d;
+  --surface-raised: #302d52;
+  --surface-inset: #141224;
+  --text: #faf6f0;
+  --text-muted: #a6a3c4;
+  --accent: #7c8cff;
+  --accent-ink: #18162b;
+  --accent-alt: #ffc48c;
+  --ok: #6ee7c8;
+  --warn: #ffc48c;
+  --danger: #ff8fa3;
 }
 
 /* 2. Light Blue */

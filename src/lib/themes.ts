@@ -12,9 +12,9 @@ export const STUDIO_THEMES: ThemeMeta[] = [
   {
     id: "dark_navy",
     label: "Dark Navy",
-    swatchPrimary: "#38bdf8",
-    swatchSurface: "#172033",
-    swatchAccent: "#fbbf24",
+    swatchPrimary: "#7c8cff",
+    swatchSurface: "#23213d",
+    swatchAccent: "#ff8fa3",
   },
   {
     id: "light_blue",
