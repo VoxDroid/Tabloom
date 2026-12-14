@@ -1,8 +1,12 @@
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
+
+pub(crate) fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "UPPERCASE")]
@@ -11,6 +15,17 @@ pub enum LogLevel {
     Info,
     Warn,
     Error,
+}
+
+impl LogLevel {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Debug => "DEBUG",
+            Self::Info => "INFO",
+            Self::Warn => "WARN",
+            Self::Error => "ERROR",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -53,7 +68,7 @@ impl LogBuffer {
         worker_id: Option<usize>,
         message: impl Into<String>,
     ) -> LogEntry {
-        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut guard = lock_unpoisoned(&self.inner);
         let id = guard.next_id;
         guard.next_id += 1;
         let timestamp_ms = SystemTime::now()
@@ -80,7 +95,7 @@ impl LogBuffer {
         worker_filter: Option<usize>,
         search: Option<&str>,
     ) -> Vec<LogEntry> {
-        let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let guard = lock_unpoisoned(&self.inner);
         let needle = search.map(|s| s.to_lowercase());
         guard
             .entries
@@ -97,16 +112,12 @@ impl LogBuffer {
     }
 
     pub fn clear(&self) {
-        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut guard = lock_unpoisoned(&self.inner);
         guard.entries.clear();
     }
 
     pub fn len(&self) -> usize {
-        self.inner
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .entries
-            .len()
+        lock_unpoisoned(&self.inner).entries.len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -114,7 +125,7 @@ impl LogBuffer {
     }
 
     pub fn export_text(&self) -> String {
-        let guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        let guard = lock_unpoisoned(&self.inner);
         guard
             .entries
             .iter()
@@ -123,7 +134,13 @@ impl LogBuffer {
                     .worker_id
                     .map(|w| format!("W{w}"))
                     .unwrap_or_else(|| "SYS".to_string());
-                format!("[{}][{:?}][{}] {}", e.timestamp_ms, e.level, wk, e.message)
+                format!(
+                    "[{}][{}][{}] {}",
+                    e.timestamp_ms,
+                    e.level.as_str(),
+                    wk,
+                    e.message
+                )
             })
             .collect::<Vec<_>>()
             .join("\n")

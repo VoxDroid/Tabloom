@@ -2,6 +2,11 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::error::{Result, TabloomError};
+use crate::proxy::{redact_url_credentials, ProxySelector};
+
+const MAX_TIMING_MS: u64 = 300_000;
+const MAX_USER_AGENT_LEN: usize = 1024;
+pub const MAX_SETTINGS_JSON_BYTES: usize = 2 * 1024 * 1024;
 
 /// Execution engine tier for Tabloom v2.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -308,6 +313,22 @@ impl Default for GuardrailConfig {
     }
 }
 
+impl GuardrailConfig {
+    pub fn validate(&self) -> Result<()> {
+        if !self.max_ram_percent.is_finite() || !(1.0..=100.0).contains(&self.max_ram_percent) {
+            return Err(TabloomError::InvalidConfig(
+                "max_ram_percent must be between 1 and 100".to_string(),
+            ));
+        }
+        if !self.max_cpu_percent.is_finite() || !(1.0..=100.0).contains(&self.max_cpu_percent) {
+            return Err(TabloomError::InvalidConfig(
+                "max_cpu_percent must be between 1 and 100".to_string(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// A saved job profile supporting multi-URL queues and up to 10,000 concurrent workers.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct JobProfile {
@@ -348,6 +369,10 @@ impl Default for JobProfile {
     }
 }
 
+fn has_ascii_control_chars(s: &str) -> bool {
+    s.bytes().any(|b| b < 0x20 || b == 0x7f)
+}
+
 impl JobProfile {
     /// Validate profile constraints before launching workers.
     pub fn validate(&self) -> Result<()> {
@@ -357,12 +382,25 @@ impl JobProfile {
             ));
         }
         for raw in &self.urls {
+            let safe_display = redact_url_credentials(raw);
+            if has_ascii_control_chars(raw) {
+                return Err(TabloomError::InvalidUrl(
+                    safe_display,
+                    "URL contains invalid control characters".to_string(),
+                ));
+            }
             let parsed = Url::parse(raw)
-                .map_err(|e| TabloomError::InvalidUrl(raw.clone(), e.to_string()))?;
+                .map_err(|e| TabloomError::InvalidUrl(safe_display.clone(), e.to_string()))?;
             if parsed.scheme() != "http" && parsed.scheme() != "https" {
                 return Err(TabloomError::InvalidUrl(
-                    raw.clone(),
+                    safe_display,
                     "only http and https URLs are supported".to_string(),
+                ));
+            }
+            if parsed.port() == Some(0) {
+                return Err(TabloomError::InvalidUrl(
+                    safe_display,
+                    "URL port must not be 0".to_string(),
                 ));
             }
         }
@@ -371,22 +409,47 @@ impl JobProfile {
                 "concurrency must be between 1 and 10000".to_string(),
             ));
         }
-        if self.timing.timeout_ms == 0 {
-            return Err(TabloomError::InvalidConfig(
-                "timeout_ms must be greater than 0".to_string(),
-            ));
+        if self.timing.timeout_ms == 0 || self.timing.timeout_ms > MAX_TIMING_MS {
+            return Err(TabloomError::InvalidConfig(format!(
+                "timeout_ms must be between 1 and {MAX_TIMING_MS}"
+            )));
         }
+        if self.timing.interval_ms > MAX_TIMING_MS || self.timing.jitter_ms > MAX_TIMING_MS {
+            return Err(TabloomError::InvalidConfig(format!(
+                "interval_ms and jitter_ms must not exceed {MAX_TIMING_MS}"
+            )));
+        }
+        for ua in &self.user_agents {
+            let trimmed = ua.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if trimmed.len() > MAX_USER_AGENT_LEN || has_ascii_control_chars(trimmed) {
+                return Err(TabloomError::InvalidConfig(
+                    "user_agent contains invalid control characters or exceeds 1024 bytes"
+                        .to_string(),
+                ));
+            }
+        }
+        ProxySelector::from_config(&self.proxy_pool)?;
         if matches!(
             self.engine_mode,
             EngineMode::PooledCdp | EngineMode::DedicatedWindow
         ) {
             if let Some(ep) = &self.cdp_endpoint {
+                let safe_display = redact_url_credentials(ep);
                 let parsed = Url::parse(ep)
-                    .map_err(|e| TabloomError::InvalidUrl(ep.clone(), e.to_string()))?;
+                    .map_err(|e| TabloomError::InvalidUrl(safe_display.clone(), e.to_string()))?;
                 if parsed.scheme() != "ws" && parsed.scheme() != "wss" {
                     return Err(TabloomError::InvalidUrl(
-                        ep.clone(),
+                        safe_display,
                         "CDP endpoint must use ws:// or wss://".to_string(),
+                    ));
+                }
+                if parsed.port() == Some(0) {
+                    return Err(TabloomError::InvalidUrl(
+                        safe_display,
+                        "CDP endpoint port must not be 0".to_string(),
                     ));
                 }
             }
@@ -396,7 +459,7 @@ impl JobProfile {
 
     /// Pick the URL assigned to a worker & cycle (round-robin across multi-URL queues).
     pub fn url_for(&self, worker_id: usize, cycle: u64) -> &str {
-        let idx = (worker_id + cycle as usize) % self.urls.len();
+        let idx = ((worker_id as u64).wrapping_add(cycle) % (self.urls.len() as u64)) as usize;
         &self.urls[idx]
     }
 
@@ -444,23 +507,51 @@ impl Default for AppSettings {
 }
 
 impl AppSettings {
-    pub fn to_json(&self) -> Result<String> {
-        Ok(serde_json::to_string_pretty(self).expect("AppSettings is always JSON-serializable"))
-    }
-
-    pub fn from_json(raw: &str) -> Result<Self> {
-        let settings: Self =
-            serde_json::from_str(raw).map_err(|e| TabloomError::Serialization(e.to_string()))?;
-        if settings.profiles.is_empty() {
+    pub fn validate(&self) -> Result<()> {
+        if self.profiles.is_empty() {
             return Err(TabloomError::InvalidConfig(
                 "settings must include at least one profile".to_string(),
             ));
         }
+        if !(10..=24).contains(&self.font_size) {
+            return Err(TabloomError::InvalidConfig(
+                "font_size must be between 10 and 24".to_string(),
+            ));
+        }
+        self.guardrails.validate()?;
+        if !self.profiles.iter().any(|p| p.id == self.active_profile_id) {
+            return Err(TabloomError::InvalidConfig(
+                "active_profile_id does not match any configured profile".to_string(),
+            ));
+        }
+        for p in &self.profiles {
+            p.validate()?;
+        }
+        Ok(())
+    }
+
+    pub fn to_json(&self) -> Result<String> {
+        Ok(serde_json::to_string_pretty(self)?)
+    }
+
+    pub fn from_json(raw: &str) -> Result<Self> {
+        if raw.len() > MAX_SETTINGS_JSON_BYTES {
+            return Err(TabloomError::InvalidConfig(
+                "settings JSON payload exceeds maximum allowed size".to_string(),
+            ));
+        }
+        let settings: Self = serde_json::from_str(raw)?;
+        settings.validate()?;
         Ok(settings)
     }
 
     /// Migrate a legacy Advanced Tab Manager v1 exported JSON settings file into Tabloom v2.
     pub fn from_legacy_v1_json(raw: &str) -> Result<Self> {
+        if raw.len() > MAX_SETTINGS_JSON_BYTES {
+            return Err(TabloomError::InvalidConfig(
+                "legacy settings JSON payload exceeds maximum allowed size".to_string(),
+            ));
+        }
         let val: serde_json::Value =
             serde_json::from_str(raw).map_err(|e| TabloomError::Serialization(e.to_string()))?;
         let obj = val.as_object().ok_or_else(|| {
@@ -507,10 +598,10 @@ impl AppSettings {
             urls: vec![url],
             iterations,
             concurrency: instances,
-            engine_mode: EngineMode::PooledCdp,
+            engine_mode: EngineMode::HttpTurbo,
             cdp_endpoint: None,
             timing: TimingConfig {
-                interval_ms: interval_sec.saturating_mul(1000),
+                interval_ms: interval_sec.saturating_mul(1000).min(MAX_TIMING_MS),
                 jitter_ms: 0,
                 timeout_ms: 10_000,
             },
@@ -544,7 +635,7 @@ impl AppSettings {
             recipe: Vec::new(),
         };
 
-        Ok(Self {
+        let settings = Self {
             theme,
             language,
             font_size,
@@ -553,6 +644,8 @@ impl AppSettings {
             guardrails: GuardrailConfig::default(),
             active_profile_id: "migrated-v1".to_string(),
             profiles: vec![profile],
-        })
+        };
+        settings.validate()?;
+        Ok(settings)
     }
 }

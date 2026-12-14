@@ -1,19 +1,32 @@
-function clonePlain<T>(value: T): T {
-  return JSON.parse(JSON.stringify(value)) as T;
-}
-
 import type {
   AppSettings,
   EngineSnapshot,
   GuardrailConfig,
   JobProfile,
+  Language,
   LogEntry,
   LogLevel,
   PlatformCapabilities,
   SystemMetrics,
+  ThemeId,
   ThrottleDecision,
 } from "./types";
-import { createDefaultSettings } from "./types";
+import { createDefaultProfile, createDefaultSettings } from "./types";
+
+function clonePlain<T>(value: T): T {
+  return JSON.parse(JSON.stringify(value)) as T;
+}
+
+const LEGACY_THEMES: ThemeId[] = [
+  "dark_navy",
+  "light_blue",
+  "dark_green",
+  "light_green",
+  "soft_pink",
+  "soft_lavender",
+];
+
+const LEGACY_LANGUAGES: Language[] = ["en", "ja", "ko", "zh", "fil"];
 
 export type InvokeFn = <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
 
@@ -101,14 +114,40 @@ export function createMockApi(): TabloomApi {
       return clonePlain(settings);
     },
     async saveSettings(next) {
+      if (!next.profiles || next.profiles.length === 0) {
+        throw new Error("at least one profile is required");
+      }
       settings = clonePlain(next);
     },
     async exportSettingsJson() {
       return JSON.stringify(settings, null, 2);
     },
-    async importSettingsJson(raw) {
-      const parsed = JSON.parse(raw) as AppSettings;
-      settings = parsed;
+    async importSettingsJson(raw, legacyV1) {
+      const obj = JSON.parse(raw) as Record<string, unknown>;
+      if (legacyV1) {
+        const next = createDefaultSettings();
+        const themeIdx = typeof obj.theme_index === "number" ? obj.theme_index : 0;
+        const langIdx = typeof obj.language_index === "number" ? obj.language_index : 0;
+        next.theme = LEGACY_THEMES[themeIdx] ?? "dark_navy";
+        next.language = LEGACY_LANGUAGES[langIdx] ?? "en";
+        const prof = createDefaultProfile("migrated-v1", "Migrated v1 Deck");
+        if (Array.isArray(obj.urls)) {
+          const urls = obj.urls.filter((u): u is string => typeof u === "string" && u.trim().length > 0);
+          if (urls.length > 0) prof.urls = urls;
+        }
+        if (typeof obj.concurrency === "number" && obj.concurrency >= 1) {
+          prof.concurrency = Math.min(10000, Math.floor(obj.concurrency));
+        }
+        next.active_profile_id = prof.id;
+        next.profiles = [prof];
+        settings = next;
+        return clonePlain(settings);
+      }
+      const parsed = obj as unknown as AppSettings;
+      if (!Array.isArray(parsed.profiles) || parsed.profiles.length === 0) {
+        throw new Error("at least one profile is required");
+      }
+      settings = clonePlain(parsed);
       return clonePlain(settings);
     },
     async startJob(profile) {
@@ -185,7 +224,12 @@ export function createMockApi(): TabloomApi {
       logs = [];
     },
     async exportLogsText() {
-      return logs.map((e) => `[${e.timestamp_ms}][${e.level}] ${e.message}`).join("\n");
+      return logs
+        .map(
+          (e) =>
+            `[${e.timestamp_ms}][${e.level}][${e.worker_id !== null ? `W${e.worker_id}` : "SYS"}] ${e.message}`,
+        )
+        .join("\n");
     },
   };
 }

@@ -2,13 +2,15 @@ import { describe, expect, it, vi } from "vitest";
 import { createMockApi, createTauriApi, type InvokeFn } from "./api";
 import { BLENDER_ICONS } from "./icons";
 import { t, TRANSLATIONS } from "./i18n";
-import { applyTheme, STUDIO_THEMES } from "./themes";
+import { applyTheme, clampFontSize, STUDIO_THEMES } from "./themes";
 import { createDefaultProfile, createDefaultSettings } from "./types";
 
 describe("Tabloom v2 TypeScript Core & Studio Assets (100% Coverage)", () => {
-  it("creates valid default profile and settings", () => {
+  it("creates valid default profile and settings matching Rust defaults", () => {
     const profile = createDefaultProfile();
-    expect(profile.concurrency).toBe(100);
+    expect(profile.name).toBe("Default Studio Deck");
+    expect(profile.concurrency).toBe(10);
+    expect(profile.timing.jitter_ms).toBe(0);
     expect(profile.engine_mode).toBe("http_turbo");
     expect(profile.resource_block.block_images).toBe(true);
 
@@ -32,8 +34,12 @@ describe("Tabloom v2 TypeScript Core & Studio Assets (100% Coverage)", () => {
     }
   });
 
-  it("exposes all 6 studio themes and applies theme attributes to DOM", () => {
+  it("exposes all 6 studio themes, clamps font size, and applies theme attributes to DOM", () => {
     expect(STUDIO_THEMES).toHaveLength(6);
+    expect(clampFontSize(5)).toBe(10);
+    expect(clampFontSize(42)).toBe(20);
+    expect(clampFontSize(Number.NaN)).toBe(13);
+
     for (const theme of STUDIO_THEMES) {
       applyTheme(theme.id, 14);
       expect(document.documentElement.getAttribute("data-theme")).toBe(theme.id);
@@ -84,9 +90,33 @@ describe("Tabloom v2 TypeScript Core & Studio Assets (100% Coverage)", () => {
     const s = await api.getSettings();
     s.theme = "soft_pink";
     await api.saveSettings(s);
+    await expect(api.saveSettings({ ...s, profiles: [] })).rejects.toThrow("at least one profile");
+
     const exported = await api.exportSettingsJson();
     const imported = await api.importSettingsJson(exported, false);
     expect(imported.theme).toBe("soft_pink");
+
+    await expect(api.importSettingsJson(JSON.stringify({ profiles: [] }), false)).rejects.toThrow(
+      "at least one profile",
+    );
+
+    const migrated = await api.importSettingsJson(
+      JSON.stringify({
+        theme_index: 3,
+        language_index: 2,
+        urls: ["https://example.org", ""],
+        concurrency: 25,
+      }),
+      true,
+    );
+    expect(migrated.theme).toBe("light_green");
+    expect(migrated.language).toBe("ko");
+    expect(migrated.profiles[0].urls).toEqual(["https://example.org"]);
+    expect(migrated.profiles[0].concurrency).toBe(25);
+
+    const migratedFallback = await api.importSettingsJson(JSON.stringify({}), true);
+    expect(migratedFallback.theme).toBe("dark_navy");
+    expect(migratedFallback.language).toBe("en");
 
     const prof = createDefaultProfile("stress", "100x Stress");
     prof.concurrency = 120;
@@ -152,7 +182,9 @@ describe("Tabloom v2 TypeScript Core & Studio Assets (100% Coverage)", () => {
     expect(warnLogs).toHaveLength(1);
     const byWorker = await api.getLogs(null, 99, null);
     expect(byWorker).toHaveLength(0);
-    expect(await api.exportLogsText()).toContain("Emergency stop");
+    const exportedLogs = await api.exportLogsText();
+    expect(exportedLogs).toContain("[SYS]");
+    expect(exportedLogs).toContain("Emergency stop");
     await api.clearLogs();
     expect(await api.getLogs()).toHaveLength(0);
   });

@@ -29,8 +29,12 @@ export interface TranslationDict {
   dedicatedWindow: string;
   resourceBlocker: string;
   proxyPool: string;
+  proxyRotationLabel: string;
   browserFlags: string;
   guardrails: string;
+  autoThrottleLabel: string;
+  maxRamLabel: string;
+  maxCpuLabel: string;
   platformCaps: string;
   clearLogs: string;
   exportLogs: string;
@@ -42,6 +46,18 @@ export interface TranslationDict {
   fontSizeLabel: string;
   autostartLabel: string;
   lockWindowLabel: string;
+  newProfile: string;
+  profileName: string;
+  deleteProfile: string;
+  cdpEndpointLabel: string;
+  filterLogsPlaceholder: string;
+  importPlaceholder: string;
+  dismiss: string;
+  pageLabel: string;
+  prevPage: string;
+  nextPage: string;
+  androidCdpNotice: string;
+  aboutSummary: string;
 }
 
 export const TRANSLATIONS: Record<Language, TranslationDict> = {
@@ -74,8 +90,12 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
     dedicatedWindow: "Dedicated Window",
     resourceBlocker: "CDP Resource Blocker",
     proxyPool: "Proxy Pool & Rotation",
+    proxyRotationLabel: "Rotation Strategy",
     browserFlags: "Chromium Launch Flags",
     guardrails: "Auto-Throttle Guardrails",
+    autoThrottleLabel: "Enable auto-throttle",
+    maxRamLabel: "Max RAM (%)",
+    maxCpuLabel: "Max CPU (%)",
     platformCaps: "Platform Capabilities",
     clearLogs: "Clear",
     exportLogs: "Export",
@@ -87,6 +107,18 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
     fontSizeLabel: "UI Scale (px)",
     autostartLabel: "Launch at system startup",
     lockWindowLabel: "Lock studio window size",
+    newProfile: "+ New Profile",
+    profileName: "Active Profile Name",
+    deleteProfile: "Delete Profile",
+    cdpEndpointLabel: "CDP WebSocket Endpoint (Local or Remote Android Bridge)",
+    filterLogsPlaceholder: "Filter logs...",
+    importPlaceholder: "Paste Tabloom v2 JSON or legacy Advanced Tab Manager v1 JSON here...",
+    dismiss: "Dismiss",
+    pageLabel: "Page",
+    prevPage: "Prev",
+    nextPage: "Next",
+    androidCdpNotice: "Android requires a remote CDP WebSocket endpoint (ws:// or wss://) for CDP/Dedicated modes.",
+    aboutSummary: "Built with Tauri v2 + Svelte 5 + Rust and custom headless Blender cel-shaded studio icons. Supports Windows, macOS, Linux, and Android.",
   },
   ja: {
     appTitle: "TABLOOM",
@@ -117,8 +149,12 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
     dedicatedWindow: "専用ウィンドウ",
     resourceBlocker: "CDPリソース遮断",
     proxyPool: "プロキシプール",
+    proxyRotationLabel: "ローテーション方式",
     browserFlags: "Chromium起動フラグ",
     guardrails: "自動スロットル保護",
+    autoThrottleLabel: "自動スロットルを有効化",
+    maxRamLabel: "最大メモリ (%)",
+    maxCpuLabel: "最大CPU (%)",
     platformCaps: "プラットフォーム機能",
     clearLogs: "消去",
     exportLogs: "出力",
@@ -130,6 +166,18 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
     fontSizeLabel: "文字サイズ (px)",
     autostartLabel: "システム起動時に実行",
     lockWindowLabel: "ウィンドウサイズ固定",
+    newProfile: "+ 新規プロファイル",
+    profileName: "選択中のプロファイル名",
+    deleteProfile: "プロファイル削除",
+    cdpEndpointLabel: "CDP WebSocketエンドポイント",
+    filterLogsPlaceholder: "ログを検索...",
+    importPlaceholder: "Tabloom v2 JSON または v1 JSON を貼り付け...",
+    dismiss: "閉じる",
+    pageLabel: "ページ",
+    prevPage: "前へ",
+    nextPage: "次へ",
+    androidCdpNotice: "AndroidでCDPモードを使用するにはリモートCDPエンドポイント（ws:// / wss://）が必要です。",
+    aboutSummary: "Tauri v2 + Svelte 5 + Rust とBlender製セルシェードアイコンで構築。Windows、macOS、Linux、Androidに対応。",
   },
   ko: {
     appTitle: "TABLOOM",
@@ -160,8 +208,12 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
     dedicatedWindow: "전용 창",
     resourceBlocker: "CDP 리소스 차단",
     proxyPool: "프록시 풀 & 로테이션",
+    proxyRotationLabel: "로테이션 방식",
     browserFlags: "Chromium 실행 플래그",
     guardrails: "자동 스로틀 가드레일",
+    autoThrottleLabel: "자동 스로틀 사용",
+    maxRamLabel: "최대 RAM (%)",
+    maxCpuLabel: "최대 CPU (%)",
     platformCaps: "플랫폼 기능",
     clearLogs: "지우기",
     exportLogs: "내보내기",
@@ -173,6 +225,18 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
     fontSizeLabel: "글꼴 크기 (px)",
     autostartLabel: "시스템 시작 시 자동 실행",
     lockWindowLabel: "창 크기 고정",
+    newProfile: "+ 새 프로필",
+    profileName: "활성 프로필 이름",
+    deleteProfile: "프로필 삭제",
+    cdpEndpointLabel: "CDP WebSocket 엔드포인트",
+    filterLogsPlaceholder: "로그 필터...",
+    importPlaceholder: "Tabloom v2 JSON 또는 v1 JSON을 붙여넣으세요...",
+    dismiss: "닫기",
+    pageLabel: "페이지",
+    prevPage: "이전",
+    nextPage: "다음",
+    androidCdpNotice: "Android에서 CDP 모드를 사용하려면 원격 CDP WebSocket 엔드포인트가 필요합니다.",
+    aboutSummary: "Tauri v2 + Svelte 5 + Rust와 Blender 셀 셰이딩 아이콘으로 제작. Windows, macOS, Linux, Android 지원.",
   },
   zh: {
     appTitle: "TABLOOM",
@@ -203,8 +267,12 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
     dedicatedWindow: "独立窗口",
     resourceBlocker: "CDP 资源拦截",
     proxyPool: "代理池轮换",
+    proxyRotationLabel: "轮换策略",
     browserFlags: "Chromium 启动参数",
     guardrails: "自动限流保护",
+    autoThrottleLabel: "启用自动限流",
+    maxRamLabel: "最大内存 (%)",
+    maxCpuLabel: "最大 CPU (%)",
     platformCaps: "平台专属能力",
     clearLogs: "清空",
     exportLogs: "导出",
@@ -216,6 +284,18 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
     fontSizeLabel: "字体大小 (px)",
     autostartLabel: "开机自启动",
     lockWindowLabel: "锁定窗口尺寸",
+    newProfile: "+ 新建配置",
+    profileName: "当前配置名称",
+    deleteProfile: "删除配置",
+    cdpEndpointLabel: "CDP WebSocket 端点",
+    filterLogsPlaceholder: "过滤日志...",
+    importPlaceholder: "在此粘贴 Tabloom v2 JSON 或旧版 v1 JSON...",
+    dismiss: "关闭",
+    pageLabel: "第",
+    prevPage: "上一页",
+    nextPage: "下一页",
+    androidCdpNotice: "Android 设备使用 CDP 模式需要配置远程 CDP WebSocket 端点。",
+    aboutSummary: "基于 Tauri v2 + Svelte 5 + Rust 及 Blender 卡通渲染图标构建，支持 Windows、macOS、Linux 与 Android。",
   },
   fil: {
     appTitle: "TABLOOM",
@@ -246,8 +326,12 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
     dedicatedWindow: "Hiwalay na Window",
     resourceBlocker: "CDP Resource Blocker",
     proxyPool: "Proxy Pool at Rotation",
+    proxyRotationLabel: "Paraan ng Rotation",
     browserFlags: "Mga Flag ng Chromium",
     guardrails: "Auto-Throttle Guardrails",
+    autoThrottleLabel: "I-on ang auto-throttle",
+    maxRamLabel: "Max RAM (%)",
+    maxCpuLabel: "Max CPU (%)",
     platformCaps: "Kakayahan ng Platform",
     clearLogs: "Burahin",
     exportLogs: "I-export",
@@ -259,6 +343,18 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
     fontSizeLabel: "Laki ng Teksto (px)",
     autostartLabel: "Buksan sa startup ng sistema",
     lockWindowLabel: "I-lock ang laki ng window",
+    newProfile: "+ Bagong Profile",
+    profileName: "Pangalan ng Profile",
+    deleteProfile: "Tanggalin ang Profile",
+    cdpEndpointLabel: "CDP WebSocket Endpoint",
+    filterLogsPlaceholder: "Salain ang logs...",
+    importPlaceholder: "I-paste ang Tabloom v2 JSON o lumang v1 JSON dito...",
+    dismiss: "Isara",
+    pageLabel: "Pahina",
+    prevPage: "Nakaraan",
+    nextPage: "Susunod",
+    androidCdpNotice: "Kailangan ng remote CDP WebSocket endpoint sa Android para sa CDP mode.",
+    aboutSummary: "Ginawa gamit ang Tauri v2 + Svelte 5 + Rust at mga Blender cel-shaded icon para sa Windows, macOS, Linux, at Android.",
   },
 };
 

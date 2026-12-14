@@ -4,6 +4,26 @@ use url::Url;
 use crate::config::{ProxyPoolConfig, ProxyRotation};
 use crate::error::{Result, TabloomError};
 
+/// Redact any embedded `user:pass@` credentials from a URL or proxy string before logging or display.
+pub fn redact_url_credentials(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Ok(mut parsed) = Url::parse(trimmed) {
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            let _ = parsed.set_username("***");
+            let _ = parsed.set_password(None);
+            return parsed.to_string();
+        }
+        return trimmed.to_string();
+    }
+    if let Some((scheme_and_creds, rest)) = trimmed.split_once('@') {
+        if let Some((scheme, _creds)) = scheme_and_creds.split_once("://") {
+            return format!("{scheme}://***@{rest}");
+        }
+        return format!("***@{rest}");
+    }
+    trimmed.to_string()
+}
+
 /// Validates and selects proxies across concurrent workers.
 #[derive(Debug)]
 pub struct ProxySelector {
@@ -28,19 +48,26 @@ impl ProxySelector {
             } else {
                 format!("http://{trimmed}")
             };
+            let safe_display = redact_url_credentials(trimmed);
             let parsed = Url::parse(&normalized)
-                .map_err(|e| TabloomError::InvalidProxy(trimmed.to_string(), e.to_string()))?;
+                .map_err(|e| TabloomError::InvalidProxy(safe_display.clone(), e.to_string()))?;
             let scheme = parsed.scheme();
             if !matches!(scheme, "http" | "https" | "socks5" | "socks5h") {
                 return Err(TabloomError::InvalidProxy(
-                    trimmed.to_string(),
+                    safe_display,
                     format!("unsupported proxy scheme '{scheme}'"),
                 ));
             }
-            if parsed.host_str().is_none() {
+            if parsed.host_str().is_none_or(str::is_empty) {
                 return Err(TabloomError::InvalidProxy(
-                    trimmed.to_string(),
+                    safe_display,
                     "proxy URL must include a host".to_string(),
+                ));
+            }
+            if parsed.port() == Some(0) {
+                return Err(TabloomError::InvalidProxy(
+                    safe_display,
+                    "proxy port must not be 0".to_string(),
                 ));
             }
             validated.push(normalized);
@@ -55,6 +82,10 @@ impl ProxySelector {
             proxies: validated,
             cursor: AtomicUsize::new(0),
         }))
+    }
+
+    pub fn proxies(&self) -> &[String] {
+        &self.proxies
     }
 
     pub fn select(&self, worker_id: usize, cycle: u64) -> &str {

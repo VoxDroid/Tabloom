@@ -14,6 +14,7 @@
   --radius-ctrl: 8px;
   --font-ui: "Space Grotesk", "Inter", system-ui, -apple-system, sans-serif;
   --font-mono: "JetBrains Mono", "Fira Code", ui-monospace, monospace;
+  --danger-ink: #ffffff;
 }
 
 /* 1. Dark Navy — Midnight Iris & Sakura Cream (Default Studio Instrument) */
@@ -31,6 +32,7 @@
   --ok: #6ee7c8;
   --warn: #ffc48c;
   --danger: #ff8fa3;
+  --danger-ink: #18162b;
 }
 
 /* 2. Light Blue */
@@ -48,6 +50,7 @@
   --ok: #10b981;
   --warn: #d97706;
   --danger: #e11d48;
+  --danger-ink: #ffffff;
 }
 
 /* 3. Dark Green */
@@ -65,6 +68,7 @@
   --ok: #4ade80;
   --warn: #facc15;
   --danger: #fb7185;
+  --danger-ink: #071912;
 }
 
 /* 4. Light Green */
@@ -82,6 +86,7 @@
   --ok: #10b981;
   --warn: #d97706;
   --danger: #e11d48;
+  --danger-ink: #ffffff;
 }
 
 /* 5. Soft Pink */
@@ -99,6 +104,7 @@
   --ok: #10b981;
   --warn: #d97706;
   --danger: #be123c;
+  --danger-ink: #ffffff;
 }
 
 /* 6. Soft Lavender */
@@ -116,6 +122,7 @@
   --ok: #10b981;
   --warn: #d97706;
   --danger: #e11d48;
+  --danger-ink: #ffffff;
 }
 
 * {
@@ -144,7 +151,7 @@ body {
 .studio-shell {
   display: grid;
   grid-template-columns: 224px 1fr;
-  min-height: 100vh;
+  min-height: 100dvh;
 }
 
 .studio-rail {
@@ -178,6 +185,7 @@ body {
   letter-spacing: 0.06em;
   font-size: 1.15em;
   line-height: 1.1;
+  overflow-wrap: anywhere;
 }
 
 .brand-sub {
@@ -228,6 +236,7 @@ body {
 }
 
 .studio-main {
+  min-width: 0;
   padding: 18px 22px 28px;
   display: flex;
   flex-direction: column;
@@ -236,11 +245,25 @@ body {
 }
 
 .cel-panel {
+  min-width: 0;
   background: var(--surface);
   border: var(--border-w) solid var(--ink);
   border-radius: var(--radius-panel);
   box-shadow: var(--shadow-panel);
   padding: 16px;
+}
+
+.status-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 14px;
+  border-color: var(--accent);
+}
+
+.status-banner.error {
+  border-color: var(--danger);
 }
 
 .cel-header {
@@ -260,6 +283,7 @@ body {
   font-weight: 800;
   text-transform: uppercase;
   letter-spacing: 0.04em;
+  overflow-wrap: anywhere;
 }
 
 .cel-title img {
@@ -299,7 +323,7 @@ body {
 
 .cel-btn.danger {
   background: var(--danger);
-  color: #ffffff;
+  color: var(--danger-ink);
 }
 
 .cel-btn.accent {
@@ -328,6 +352,18 @@ body {
   color: var(--text);
   font-family: var(--font-mono);
   font-size: 0.95em;
+}
+
+.nav-btn:focus-visible,
+.cel-btn:focus-visible,
+.chip:focus-visible,
+.theme-card:focus-visible,
+.cel-input:focus-visible,
+.cel-textarea:focus-visible,
+.cel-select:focus-visible,
+input[type="checkbox"]:focus-visible {
+  outline: 3px solid var(--accent-alt);
+  outline-offset: 2px;
 }
 
 .field-grid {
@@ -376,6 +412,7 @@ body {
 }
 
 .kpi-box {
+  min-width: 0;
   background: var(--surface-raised);
   border: var(--border-w) solid var(--ink);
   border-radius: var(--radius-ctrl);
@@ -454,6 +491,7 @@ body {
 .log-console {
   max-height: 340px;
   overflow-y: auto;
+  overflow-wrap: anywhere;
   background: var(--surface-inset);
   border: var(--border-w) solid var(--ink);
   border-radius: var(--radius-ctrl);
@@ -531,7 +569,7 @@ body {
     padding-bottom: calc(80px + env(safe-area-inset-bottom, 0px));
   }
   .studio-main {
-    padding: 14px 14px calc(24px + env(safe-area-inset-bottom, 0px));
+    padding: calc(14px + env(safe-area-inset-top, 0px)) 14px calc(24px + env(safe-area-inset-bottom, 0px));
   }
   .studio-rail {
     position: fixed;
@@ -552,9 +590,11 @@ body {
     flex-direction: row;
     margin-top: 0;
     width: 100%;
-    justify-content: space-around;
+    justify-content: flex-start;
   }
   .nav-btn {
+    flex: 0 0 auto;
+    min-height: 48px;
     flex-direction: column;
     gap: 2px;
     padding: 6px 8px;

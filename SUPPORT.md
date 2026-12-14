@@ -6,7 +6,7 @@ Thank you for using **Tabloom**! Here is where to find documentation, troublesho
 
 - **Documentation**: Start with the [README](README.md) for installation, 3-tier engine modes, CLI usage, and v1 migration guides.
 - **In-App About Workspace**: Open the **About** tab inside Tabloom to view detected platform capabilities, version details, and project links.
-- **Releases & Changelog**: Check [Releases](https://github.com/VoxDroid/Tabloom/releases) and [CHANGELOG.md](CHANGELOG.md) for the latest fixes and downloads.
+- **Releases & Verification**: Check [Releases](https://github.com/VoxDroid/Tabloom/releases) and [CHANGELOG.md](CHANGELOG.md) for the latest downloads and `SHA256SUMS.txt` checksums.
 
 ## Reporting Issues
 
@@ -14,7 +14,7 @@ Before opening a new issue on [GitHub Issues](https://github.com/VoxDroid/Tabloo
 
 1. Search existing issues to avoid duplicates.
 2. Choose the matching template (**Bug Report**, **Feature Request**, **Documentation Issue**, or **Support Question**).
-3. Include your platform (Windows, macOS, Linux, Android, or VPS CLI), Tabloom version, engine mode (`http_turbo`, `pooled_cdp`, or `dedicated_window`), and relevant logs from the **Logs** workspace.
+3. Include your platform (Windows, macOS, Linux, Android, or VPS CLI), Tabloom version, engine mode (`http_turbo`, `pooled_cdp`, or `dedicated_window`), and relevant logs from the **Logs** workspace (review exported logs to ensure no private URLs or headers are included).
 
 ## Community & Direct Contact
 
