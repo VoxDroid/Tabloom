@@ -1531,7 +1531,7 @@ async fn test_round2_redaction_validation_and_lifecycle_hardening() {
         TabloomError::AlreadyRunning
     );
     // Error logs must not leak EarlySecret
-    for entry in eng.logs().list(None, None, None) {
+    for entry in eng.logs().query(None, None, None) {
         assert!(!entry.message.contains("EarlySecret"));
     }
     // stop() must succeed even though all workers are in WorkerStatus::Error
