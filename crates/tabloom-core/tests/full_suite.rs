@@ -794,16 +794,34 @@ async fn test_stop_while_paused_and_stop_during_delay() {
         },
         ..JobProfile::default()
     };
+    async fn wait_until<F: Fn() -> bool>(cond: F) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while !cond() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "wait_until timed out"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
     engine.start(prof.clone()).unwrap();
-    tokio::time::sleep(Duration::from_millis(60)).await;
+    wait_until(|| engine.snapshot().completed_cycles >= 1).await;
     engine.pause().unwrap();
-    tokio::time::sleep(Duration::from_millis(40)).await;
+    wait_until(|| {
+        engine
+            .snapshot()
+            .workers
+            .iter()
+            .any(|w| w.status == WorkerStatus::Paused)
+    })
+    .await;
     engine.stop().await.unwrap();
     assert!(!engine.is_running());
 
     // Stop directly while workers are sleeping in wait_or_stop (no prior pause)
     engine.start(prof).unwrap();
-    tokio::time::sleep(Duration::from_millis(60)).await;
+    wait_until(|| engine.snapshot().completed_cycles >= 1).await;
     engine.stop().await.unwrap();
     assert!(!engine.is_running());
 
@@ -821,11 +839,19 @@ async fn test_stop_while_paused_and_stop_during_delay() {
         ..JobProfile::default()
     };
     engine.start(fast_prof.clone()).unwrap();
-    tokio::time::sleep(Duration::from_millis(20)).await;
+    wait_until(|| engine.snapshot().completed_cycles >= 1).await;
     engine.pause().unwrap();
-    tokio::time::sleep(Duration::from_millis(25)).await;
+    wait_until(|| {
+        engine
+            .snapshot()
+            .workers
+            .iter()
+            .any(|w| w.status == WorkerStatus::Paused)
+    })
+    .await;
     engine.resume().unwrap();
-    tokio::time::sleep(Duration::from_millis(20)).await;
+    let before_resume = engine.snapshot().completed_cycles;
+    wait_until(|| engine.snapshot().completed_cycles > before_resume).await;
     engine.stop().await.unwrap();
     assert!(!engine.is_running());
 
@@ -1359,20 +1385,31 @@ async fn test_post_finish_controls_without_wait_and_cdp_ping_and_drop() {
     engine.resume().unwrap();
     engine.stop().await.unwrap();
 
+    async fn wait_idle(eng: &TabloomEngine) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while eng.is_running() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "wait_idle timed out"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
     // Start right after 1-iteration job finishes without wait_for_completion()
     engine.start(prof.clone()).unwrap();
-    tokio::time::sleep(Duration::from_millis(80)).await;
+    wait_idle(&engine).await;
     assert!(!engine.is_running());
     engine.start(prof.clone()).unwrap();
-    tokio::time::sleep(Duration::from_millis(80)).await;
+    wait_idle(&engine).await;
     assert!(matches!(engine.pause(), Err(TabloomError::NotRunning)));
 
     engine.start(prof.clone()).unwrap();
-    tokio::time::sleep(Duration::from_millis(80)).await;
+    wait_idle(&engine).await;
     assert!(matches!(engine.resume(), Err(TabloomError::NotRunning)));
 
     engine.start(prof.clone()).unwrap();
-    tokio::time::sleep(Duration::from_millis(80)).await;
+    wait_idle(&engine).await;
     assert!(matches!(engine.stop().await, Err(TabloomError::NotRunning)));
     srv.abort();
 }
@@ -1395,4 +1432,110 @@ async fn test_http_turbo_connection_refused_records_error() {
     net_eng.start(net_prof).unwrap();
     net_eng.wait_for_completion().await;
     assert_eq!(net_eng.snapshot().total_errors, 1);
+}
+
+#[tokio::test]
+async fn test_round2_redaction_validation_and_lifecycle_hardening() {
+    use tabloom_core::proxy::{redact_url_credentials, redact_urls_in_text};
+
+    // 1. ProxySelector manual Debug redacts credentials
+    let sel = ProxySelector::from_config(&ProxyPoolConfig {
+        enabled: true,
+        rotation: ProxyRotation::RoundRobin,
+        proxies: vec!["http://alice:TopSecretPass@127.0.0.1:8080".into()],
+    })
+    .unwrap()
+    .unwrap();
+    let dbg = format!("{sel:?}");
+    assert!(dbg.contains("***@127.0.0.1:8080"));
+    assert!(!dbg.contains("TopSecretPass"));
+
+    // 2. redact_url_credentials handles @ inside password + no-creds malformed scheme + bare creds
+    assert_eq!(
+        redact_url_credentials("http://user:p@ss@bad host:8080/path"),
+        "http://***@bad host:8080/path"
+    );
+    assert_eq!(
+        redact_url_credentials("http://bad host:8080/path"),
+        "http://bad host:8080/path"
+    );
+    assert_eq!(
+        redact_url_credentials("user:p@ss@proxy:8080"),
+        "***@proxy:8080"
+    );
+
+    // 3. redact_urls_in_text strips embedded URL credentials from error chains
+    let msg = "error sending request for url (http://alice:Secret123@127.0.0.1:9/a): via socks5://bob:Secret456@127.0.0.1:1080;";
+    let cleaned = redact_urls_in_text(msg);
+    assert!(!cleaned.contains("Secret123"));
+    assert!(!cleaned.contains("Secret456"));
+    assert!(cleaned.contains("***@127.0.0.1:9/a"));
+    assert!(cleaned.contains("***@127.0.0.1:1080"));
+
+    // 4. JobProfile::validate rejects out-of-bounds recipe steps & extra_args
+    let mut bad_wait = JobProfile::default();
+    bad_wait.recipe = vec![ActionStep::WaitMs { ms: 999_999 }];
+    assert!(bad_wait.validate().is_err());
+
+    let mut bad_sel = JobProfile::default();
+    bad_sel.recipe = vec![ActionStep::ClickSelector {
+        selector: "  ".into(),
+    }];
+    assert!(bad_sel.validate().is_err());
+
+    let mut bad_assert = JobProfile::default();
+    bad_assert.recipe = vec![ActionStep::AssertText {
+        text: "bad\ntext".into(),
+    }];
+    assert!(bad_assert.validate().is_err());
+
+    let mut bad_extra = JobProfile::default();
+    bad_extra.browser_flags.extra_args = vec!["--flag\r\n".into()];
+    assert!(bad_extra.validate().is_err());
+
+    // 5. initial_workers redacts URL credentials AND start() rejects AlreadyRunning while wait_for_completion is active
+    //    AND stop() cleanly terminates workers sleeping in interval_ms after WorkerStatus::Error
+    let eng = Arc::new(TabloomEngine::new(32));
+    let err_prof = JobProfile {
+        urls: vec!["http://alice:EarlySecret@127.0.0.1:1/".into()],
+        concurrency: 1,
+        iterations: 0,
+        engine_mode: EngineMode::HttpTurbo,
+        timing: TimingConfig {
+            interval_ms: 5_000,
+            jitter_ms: 0,
+            timeout_ms: 200,
+        },
+        ..Default::default()
+    };
+    eng.start(err_prof.clone()).unwrap();
+    let initial_snap = eng.snapshot();
+    assert!(!initial_snap.workers[0].url.contains("EarlySecret"));
+    assert!(initial_snap.workers[0].url.contains("***@127.0.0.1:1/"));
+
+    let eng_wait = Arc::clone(&eng);
+    let waiter = tokio::spawn(async move { eng_wait.wait_for_completion().await });
+
+    // Wait until worker records its first error and enters interval_ms sleep
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while eng.snapshot().total_errors == 0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "expected worker error"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    // start() must still return AlreadyRunning even while wait_for_completion() is awaiting
+    assert_eq!(
+        eng.start(err_prof).unwrap_err(),
+        TabloomError::AlreadyRunning
+    );
+    // Error logs must not leak EarlySecret
+    for entry in eng.logs().list(None, None, None) {
+        assert!(!entry.message.contains("EarlySecret"));
+    }
+    // stop() must succeed even though all workers are in WorkerStatus::Error
+    eng.stop().await.unwrap();
+    waiter.await.unwrap();
+    assert!(!eng.is_running());
 }

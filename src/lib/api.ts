@@ -126,17 +126,16 @@ export function createMockApi(): TabloomApi {
       const obj = JSON.parse(raw) as Record<string, unknown>;
       if (legacyV1) {
         const next = createDefaultSettings();
-        const themeIdx = typeof obj.theme_index === "number" ? obj.theme_index : 0;
-        const langIdx = typeof obj.language_index === "number" ? obj.language_index : 0;
+        const themeIdx = typeof obj.theme === "number" ? obj.theme : 0;
+        const langIdx = typeof obj.language === "number" ? obj.language : 0;
         next.theme = LEGACY_THEMES[themeIdx] ?? "dark_navy";
         next.language = LEGACY_LANGUAGES[langIdx] ?? "en";
         const prof = createDefaultProfile("migrated-v1", "Migrated v1 Deck");
-        if (Array.isArray(obj.urls)) {
-          const urls = obj.urls.filter((u): u is string => typeof u === "string" && u.trim().length > 0);
-          if (urls.length > 0) prof.urls = urls;
+        if (typeof obj.url === "string" && obj.url.trim().length > 0) {
+          prof.urls = [obj.url.trim()];
         }
-        if (typeof obj.concurrency === "number" && obj.concurrency >= 1) {
-          prof.concurrency = Math.min(10000, Math.floor(obj.concurrency));
+        if (typeof obj.instances === "number" && obj.instances >= 1) {
+          prof.concurrency = Math.min(10000, Math.floor(obj.instances));
         }
         next.active_profile_id = prof.id;
         next.profiles = [prof];

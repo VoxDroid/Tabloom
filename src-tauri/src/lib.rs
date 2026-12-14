@@ -1,6 +1,10 @@
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+
+static TMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 use tabloom_core::config::MAX_SETTINGS_JSON_BYTES;
 use tabloom_core::{
@@ -41,39 +45,58 @@ pub(crate) fn load_settings_from_path(path: &Path) -> AppSettings {
     AppSettings::from_json(&raw).unwrap_or_default()
 }
 
+fn write_restricted_file(path: &Path, contents: &[u8]) -> Result<(), String> {
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts
+        .open(path)
+        .map_err(|e| format!("failed to open settings temp file: {e}"))?;
+    file.write_all(contents)
+        .map_err(|e| format!("failed to write settings temp file: {e}"))?;
+    Ok(())
+}
+
 pub(crate) fn persist_settings_to_path(
     path: Option<&Path>,
     settings: &AppSettings,
 ) -> Result<(), String> {
+    let json = settings.to_json().map_err(|e| e.to_string())?;
+    if json.len() > MAX_SETTINGS_JSON_BYTES {
+        return Err(format!(
+            "settings JSON exceeds maximum size of {MAX_SETTINGS_JSON_BYTES} bytes"
+        ));
+    }
     let Some(target) = path else {
         return Ok(());
     };
     if let Some(parent) = target.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("failed to create config dir: {e}"))?;
     }
-    let json = settings.to_json().map_err(|e| e.to_string())?;
-    let tmp = target.with_extension("json.tmp");
-    fs::write(&tmp, json).map_err(|e| format!("failed to write settings temp file: {e}"))?;
-    fs::rename(&tmp, target).map_err(|e| format!("failed to finalize settings file: {e}"))?;
+    let seq = TMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp = target.with_extension(format!("json.{}.{seq}.tmp", std::process::id()));
+    write_restricted_file(&tmp, json.as_bytes())?;
+    if let Err(e) = fs::rename(&tmp, target) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("failed to finalize settings file: {e}"));
+    }
     Ok(())
 }
 
-#[cfg(test)]
-pub(crate) fn save_settings_sync(state: &AppState, settings: AppSettings) -> Result<(), String> {
+pub(crate) fn validate_and_persist_settings(
+    path: Option<&Path>,
+    settings: &AppSettings,
+) -> Result<(), String> {
     settings.validate().map_err(|e| e.to_string())?;
-    let path = state
-        .settings_path
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone();
-    persist_settings_to_path(path.as_deref(), &settings)?;
-    *state.settings.lock().unwrap_or_else(|e| e.into_inner()) = settings;
-    Ok(())
+    persist_settings_to_path(path, settings)
 }
 
-#[cfg(test)]
-pub(crate) fn import_settings_sync(
-    state: &AppState,
+pub(crate) fn parse_and_persist_import(
+    path: Option<&Path>,
     raw: &str,
     legacy_v1: bool,
 ) -> Result<AppSettings, String> {
@@ -88,23 +111,11 @@ pub(crate) fn import_settings_sync(
         AppSettings::from_json(raw)
     }
     .map_err(|e| e.to_string())?;
-    let path = state
-        .settings_path
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone();
-    persist_settings_to_path(path.as_deref(), &parsed)?;
-    *state.settings.lock().unwrap_or_else(|e| e.into_inner()) = parsed.clone();
+    persist_settings_to_path(path, &parsed)?;
     Ok(parsed)
 }
 
-#[cfg(test)]
-pub(crate) fn export_settings_sync(state: &AppState) -> Result<String, String> {
-    let settings = state
-        .settings
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .clone();
+pub(crate) fn serialize_settings(settings: &AppSettings) -> Result<String, String> {
     settings.to_json().map_err(|e| e.to_string())
 }
 
@@ -134,7 +145,6 @@ fn get_settings(state: State<'_, AppState>) -> AppSettings {
 
 #[tauri::command]
 async fn save_settings(state: State<'_, AppState>, settings: AppSettings) -> Result<(), String> {
-    settings.validate().map_err(|e| e.to_string())?;
     let path = state
         .settings_path
         .lock()
@@ -142,7 +152,7 @@ async fn save_settings(state: State<'_, AppState>, settings: AppSettings) -> Res
         .clone();
     let settings_for_disk = settings.clone();
     tauri::async_runtime::spawn_blocking(move || {
-        persist_settings_to_path(path.as_deref(), &settings_for_disk)
+        validate_and_persist_settings(path.as_deref(), &settings_for_disk)
     })
     .await
     .map_err(|e| e.to_string())??;
@@ -157,7 +167,7 @@ async fn export_settings_json(state: State<'_, AppState>) -> Result<String, Stri
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clone();
-    tauri::async_runtime::spawn_blocking(move || settings.to_json().map_err(|e| e.to_string()))
+    tauri::async_runtime::spawn_blocking(move || serialize_settings(&settings))
         .await
         .map_err(|e| e.to_string())?
 }
@@ -168,25 +178,13 @@ async fn import_settings_json(
     raw: String,
     legacy_v1: bool,
 ) -> Result<AppSettings, String> {
-    if raw.len() > MAX_SETTINGS_JSON_BYTES {
-        return Err(format!(
-            "settings JSON exceeds maximum size of {MAX_SETTINGS_JSON_BYTES} bytes"
-        ));
-    }
     let path = state
         .settings_path
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clone();
     let parsed = tauri::async_runtime::spawn_blocking(move || {
-        let parsed = if legacy_v1 {
-            AppSettings::from_legacy_v1_json(&raw)
-        } else {
-            AppSettings::from_json(&raw)
-        }
-        .map_err(|e| e.to_string())?;
-        persist_settings_to_path(path.as_deref(), &parsed)?;
-        Ok::<AppSettings, String>(parsed)
+        parse_and_persist_import(path.as_deref(), &raw, legacy_v1)
     })
     .await
     .map_err(|e| e.to_string())??;
@@ -333,34 +331,44 @@ mod tests {
         let path = temp_settings_file("roundtrip");
         let _ = fs::remove_file(&path);
 
-        let state = AppState::default();
-        *state.settings_path.lock().unwrap() = Some(path.clone());
-
         let settings = AppSettings {
             font_size: 15,
             ..Default::default()
         };
-        save_settings_sync(&state, settings.clone()).expect("save valid settings");
+        validate_and_persist_settings(Some(&path), &settings).expect("save valid settings");
         assert!(path.exists());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "settings.json must be owner-only 0600");
+        }
 
         let loaded = load_settings_from_path(&path);
         assert_eq!(loaded.font_size, 15);
 
-        let exported = export_settings_sync(&state).expect("export");
+        let exported = serialize_settings(&loaded).expect("export");
         assert!(exported.contains("\"font_size\": 15"));
 
         // Invalid settings (empty profiles) rejected
         let mut bad = AppSettings::default();
         bad.profiles.clear();
-        assert!(save_settings_sync(&state, bad).is_err());
+        assert!(validate_and_persist_settings(Some(&path), &bad).is_err());
+
+        // Oversized save rejected (> MAX_SETTINGS_JSON_BYTES)
+        let mut oversized = AppSettings::default();
+        oversized.profiles[0].urls = vec!["https://example.com/".to_string(); 120_000];
+        assert!(validate_and_persist_settings(Some(&path), &oversized).is_err());
 
         // Oversized import rejected
         let huge = " ".repeat(MAX_SETTINGS_JSON_BYTES + 1);
-        assert!(import_settings_sync(&state, &huge, false).is_err());
+        assert!(parse_and_persist_import(Some(&path), &huge, false).is_err());
 
         // Legacy v1 import works and persists
         let legacy = r#"{"theme": 4, "language": 1, "url": "https://example.com"}"#;
-        let migrated = import_settings_sync(&state, legacy, true).expect("legacy migrate");
+        let migrated =
+            parse_and_persist_import(Some(&path), legacy, true).expect("legacy migrate");
         assert_eq!(migrated.theme, tabloom_core::ThemeId::SoftPink);
         assert_eq!(migrated.language, tabloom_core::Language::Ja);
 

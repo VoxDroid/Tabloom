@@ -24,7 +24,7 @@ Complete ground-up architectural revamp from Python/PyQt6/Selenium to **Rust + T
 ### Added
 - **3-Tier Rust Async Engine (`crates/tabloom-core`)**:
   - `http_turbo` (`reqwest` + `tokio`) pure async worker pool capable of 1,000+ concurrent cycles.
-  - `pooled_cdp` (`tokio-tungstenite`) direct WebSocket Chrome DevTools Protocol multiplexer with isolated `BrowserContext`s, resource blocking (`Network.setBlockedURLs`), custom User-Agent overrides, proxy pool rotation (`round_robin`, `random`, `per_worker`), and no-code action recipes (`navigate`, `wait`, `click`, `scroll`, `eval_js`).
+  - `pooled_cdp` (`tokio-tungstenite`) direct WebSocket Chrome DevTools Protocol multiplexer with isolated `BrowserContext`s, resource blocking (`Network.setBlockedURLs`), custom User-Agent overrides, proxy pool rotation (`round_robin`, `random`, `sticky_per_worker`), and no-code action recipes (`wait_ms`, `scroll_y`, `click_selector`, `assert_text`).
   - `dedicated_window` mode and Android **Remote CDP Bridge** (`ws://` / `wss://`).
 - **Live Telemetry & Guardrails**: Real-time CPU/RAM monitoring via `sysinfo` with safe concurrency recommendations.
 - **Headless VPS CLI (`crates/tabloom-cli`)**: Standalone `tabloom-cli` (`info`, `run`, `run-profile`) for 24/7 server execution.

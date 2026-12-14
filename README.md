@@ -72,9 +72,9 @@ The core engine (`crates/tabloom-core`) is decoupled from the UI so the exact sa
    - On **Android**, operates as a **Remote CDP Bridge** (`ws://` / `wss://`), letting you control a desktop or VPS Chromium pool from mobile.
 
 ### Automation & Safety Controls
-- **Telemetry & Guardrails**: Continuously monitors host CPU and memory via `sysinfo`, computes safe concurrency recommendations (`recommend_safe_concurrency`), and surfaces live throttle warnings when thresholds are exceeded.
-- **Proxy Pool Rotation**: Supports `round_robin`, `random`, and `per_worker` rotation strategies with URI validation and automatic credential redaction in logs and worker snapshots.
-- **No-Code Action Recipes**: Composable per-cycle steps (`navigate`, `wait`, `click`, `scroll`, `eval_js`).
+- **Telemetry & Guardrails**: Continuously monitors host CPU and memory via `sysinfo`, evaluates resource guardrails (`evaluate_guardrails` returning `ThrottleDecision`: `allow`, `throttle_ram`, `throttle_cpu`), and surfaces live throttle warnings when thresholds are exceeded.
+- **Proxy Pool Rotation**: Supports `round_robin`, `random`, and `sticky_per_worker` rotation strategies with URI validation and automatic credential redaction in logs and worker snapshots.
+- **No-Code Action Recipes**: Composable per-cycle steps (`wait_ms`, `scroll_y`, `click_selector`, `assert_text`).
 - **Chromium Flags**: Full support for all 9 flags (`headless`, `disable_gpu`, `incognito`, `disable_extensions`, `start_maximized`, `disable_notifications`, `disable_web_security`, `no_sandbox`, `disable_dev_shm`) plus custom `extra_args`.
 - **Ring-Buffer Logger**: Bounded, lock-safe log ring buffer with level filtering, credential redaction, and plain-text export.
 
@@ -119,7 +119,7 @@ Download the latest binaries and `SHA256SUMS.txt` from [GitHub Releases](https:/
 
 ## Headless VPS CLI (`tabloom-cli`)
 
-Run Tabloom profiles 24/7 on a Linux VPS, macOS server, or Windows machine without a GUI (`Ctrl+C` triggers graceful engine shutdown with exit code `130`):
+Run Tabloom profiles 24/7 on a Linux VPS, macOS server, or Windows machine without a GUI (`Ctrl+C` / `SIGINT` exits `130` and `SIGTERM` exits `143` after graceful engine shutdown):
 
 ```bash
 # Inspect detected platform, capabilities, and engine defaults
@@ -133,16 +133,12 @@ tabloom-cli run \
   --interval-ms 500 \
   --timeout-ms 15000
 
-# Run with a proxy pool or CDP endpoint
-tabloom-cli run \
-  --url https://example.com \
-  --mode pooled_cdp \
-  --cdp-endpoint ws://127.0.0.1:9222/devtools/browser/... \
-  --concurrency 10 \
-  --iterations 3
-
-# Run a saved or exported Tabloom profile JSON file
+# Run a saved or exported Tabloom profile JSON file (for Pooled CDP, Proxy Pools, or Action Recipes)
 tabloom-cli run-profile ./my-profile.json
+
+# Print CLI help or version
+tabloom-cli --help
+tabloom-cli --version
 ```
 
 ---

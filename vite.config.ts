@@ -18,13 +18,20 @@ export default defineConfig(({ mode }) => ({
     coverage: {
       provider: "v8",
       reporter: ["text", "lcov"],
-      include: ["src/lib/**/*.ts"],
+      include: ["src/lib/**/*.ts", "src/App.svelte"],
       exclude: ["src/lib/**/*.test.ts"],
       thresholds: {
-        lines: 100,
-        functions: 100,
-        branches: 95,
-        statements: 100,
+        "src/lib/**/*.ts": {
+          lines: 100,
+          functions: 100,
+          branches: 95,
+          statements: 100,
+        },
+        "src/App.svelte": {
+          lines: 80,
+          functions: 80,
+          statements: 80,
+        },
       },
     },
   },

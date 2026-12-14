@@ -33,7 +33,7 @@ For non-sensitive security hardening suggestions, you may also use the **Securit
 - **Scoped Android Network Security**: The Android APK uses `res/xml/network_security_config.xml` with cleartext disabled globally and permitted only for loopback/emulator targets (`localhost`, `127.0.0.1`, `10.0.2.2`).
 - **Automatic Credential Redaction**: Proxy and target URL credentials (`user:pass@host`) are redacted before entering ring-buffer logs or worker snapshots. Users should still review exported logs before sharing them publicly.
 - **Release Integrity**: Tagged releases fail fast if Android signing secrets are missing and publish `SHA256SUMS.txt` alongside all desktop, Android, and CLI artifacts.
-- **Least Privilege & Recipe Caution**: Avoid exposing remote Chromium CDP endpoints to untrusted public networks without authentication or SSH tunneling, and only execute `eval_js` action recipes from trusted profiles.
+- **Least Privilege & Recipe Caution**: Avoid exposing remote Chromium CDP endpoints to untrusted public networks without authentication or SSH tunneling, and only run CDP action recipes (`click_selector`, `assert_text`, `scroll_y`, `wait_ms`) from trusted profiles.
 
 ---
 

@@ -5,19 +5,31 @@ use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use tokio::net::TcpStream;
 use tokio::time::{timeout, timeout_at, Instant};
-use tokio_tungstenite::{connect_async, tungstenite::Message, MaybeTlsStream, WebSocketStream};
+use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
+use tokio_tungstenite::{
+    connect_async_with_config, tungstenite::Message, MaybeTlsStream, WebSocketStream,
+};
 
 use crate::config::{ActionStep, ResourceBlockConfig};
 use crate::error::{Result, TabloomError};
+use crate::proxy::redact_urls_in_text;
+
+const MAX_CDP_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
+const MAX_CDP_FRAME_BYTES: usize = 1024 * 1024;
 
 async fn send_cdp_text(
     ws: &mut WebSocketStream<MaybeTlsStream<TcpStream>>,
     method: &str,
     payload: String,
+    timeout_dur: Duration,
 ) -> Result<()> {
-    ws.send(Message::Text(payload.into()))
-        .await
-        .map_err(|e| TabloomError::Cdp(format!("send failed on {method}: {e}")))
+    match timeout(timeout_dur, ws.send(Message::Text(payload.into()))).await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(e)) => Err(TabloomError::Cdp(redact_urls_in_text(&format!(
+            "send failed on {method}: {e}"
+        )))),
+        Err(_) => Err(TabloomError::Cdp(format!("send timed out on {method}"))),
+    }
 }
 
 /// Lightweight async Chrome DevTools Protocol (CDP) session client over WebSocket.
@@ -56,10 +68,21 @@ impl CdpClient {
         resource_block: &ResourceBlockConfig,
         recipe: &[ActionStep],
     ) -> Result<()> {
-        let (mut ws, _) = timeout(self.timeout_dur, connect_async(&self.ws_url))
-            .await
-            .map_err(|_| TabloomError::Cdp("connection timed out".to_string()))?
-            .map_err(|e| TabloomError::Cdp(format!("websocket connect failed: {e}")))?;
+        let mut ws_config = WebSocketConfig::default();
+        ws_config.max_message_size = Some(MAX_CDP_MESSAGE_BYTES);
+        ws_config.max_frame_size = Some(MAX_CDP_FRAME_BYTES);
+
+        let (mut ws, _) = timeout(
+            self.timeout_dur,
+            connect_async_with_config(&self.ws_url, Some(ws_config), false),
+        )
+        .await
+        .map_err(|_| TabloomError::Cdp("connection timed out".to_string()))?
+        .map_err(|e| {
+            TabloomError::Cdp(redact_urls_in_text(&format!(
+                "websocket connect failed: {e}"
+            )))
+        })?;
 
         let mut send_cmd =
             async |method: &str, params: Value, session_id: Option<&str>| -> Result<Value> {
@@ -72,7 +95,7 @@ impl CdpClient {
                 if let Some(sid) = session_id {
                     payload["sessionId"] = json!(sid);
                 }
-                send_cdp_text(&mut ws, method, payload.to_string()).await?;
+                send_cdp_text(&mut ws, method, payload.to_string(), self.timeout_dur).await?;
 
                 let deadline = Instant::now() + self.timeout_dur;
                 loop {
@@ -80,7 +103,11 @@ impl CdpClient {
                         .await
                         .map_err(|_| TabloomError::Cdp(format!("timeout waiting for {method}")))?
                         .ok_or_else(|| TabloomError::Cdp(format!("socket closed during {method}")))?
-                        .map_err(|e| TabloomError::Cdp(format!("read error on {method}: {e}")))?;
+                        .map_err(|e| {
+                            TabloomError::Cdp(redact_urls_in_text(&format!(
+                                "read error on {method}: {e}"
+                            )))
+                        })?;
 
                     if let Message::Text(txt) = frame {
                         let v: Value = serde_json::from_str(&txt).map_err(|e| {
@@ -88,7 +115,9 @@ impl CdpClient {
                         })?;
                         if v.get("id").and_then(Value::as_u64) == Some(id) {
                             if let Some(err) = v.get("error") {
-                                return Err(TabloomError::Cdp(format!("{method} error: {err}")));
+                                return Err(TabloomError::Cdp(redact_urls_in_text(&format!(
+                                    "{method} error: {err}"
+                                ))));
                             }
                             return Ok(v.get("result").cloned().unwrap_or(Value::Null));
                         }
@@ -215,7 +244,7 @@ impl CdpClient {
             None,
         )
         .await;
-        let _ = ws.close(None).await;
+        let _ = timeout(self.timeout_dur, ws.close(None)).await;
         cycle_result
     }
 }
@@ -224,10 +253,10 @@ impl CdpClient {
 mod tests {
     use super::*;
     use tokio::net::TcpListener;
-    use tokio_tungstenite::accept_async;
+    use tokio_tungstenite::{accept_async, connect_async};
 
     #[tokio::test]
-    async fn test_cdp_send_failure_and_clean_socket_close() {
+    async fn test_cdp_send_failure_timeout_and_clean_socket_close() {
         // 1. Clean close frame from server -> triggers `socket closed during ...`
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -262,12 +291,46 @@ mod tests {
         });
         let (mut ws, _) = connect_async(format!("ws://{addr2}")).await.unwrap();
         let _ = ws.close(None).await;
-        let send_err = send_cdp_text(&mut ws, "Page.navigate", "{}".to_string())
-            .await
-            .unwrap_err();
+        let send_err = send_cdp_text(
+            &mut ws,
+            "Page.navigate",
+            "{}".to_string(),
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap_err();
         assert!(send_err
             .to_string()
             .contains("send failed on Page.navigate"));
         server2.await.unwrap();
+
+        // 3. Zero timeout on send -> triggers `send timed out on ...`
+        let listener3 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr3 = listener3.local_addr().unwrap();
+        let server3 = tokio::spawn(async move {
+            let (stream, _) = listener3.accept().await.unwrap();
+            let _ws = accept_async(stream).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        });
+        let (mut ws3, _) = connect_async(format!("ws://{addr3}")).await.unwrap();
+        let big_payload = "x".repeat(64 * 1024);
+        let mut timed_out = false;
+        for _ in 0..512 {
+            if let Err(e) = send_cdp_text(
+                &mut ws3,
+                "Page.navigate",
+                big_payload.clone(),
+                Duration::ZERO,
+            )
+            .await
+            {
+                if e.to_string().contains("send timed out on Page.navigate") {
+                    timed_out = true;
+                    break;
+                }
+            }
+        }
+        assert!(timed_out, "expected send_cdp_text timeout");
+        server3.abort();
     }
 }
