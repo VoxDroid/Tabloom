@@ -157,18 +157,21 @@ export interface LogEntry {
   message: string;
 }
 
-export function createDefaultProfile(id = "default", name = "Studio Deck 100x"): JobProfile {
+export function createDefaultProfile(
+  id = "default",
+  name = "Default Studio Deck",
+): JobProfile {
   return {
     id,
     name,
     urls: ["https://example.com"],
     iterations: 0,
-    concurrency: 100,
+    concurrency: 10,
     engine_mode: "http_turbo",
     cdp_endpoint: null,
     timing: {
       interval_ms: 1000,
-      jitter_ms: 150,
+      jitter_ms: 0,
       timeout_ms: 10000,
     },
     user_agents: [],

@@ -1,21 +1,25 @@
 use std::collections::HashMap;
 use std::error::Error as StdError;
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, ACCEPT_LANGUAGE};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{watch, Mutex as AsyncMutex, Semaphore};
 use tokio::task::JoinHandle;
+use tokio::time::{timeout_at, Instant as TokioInstant};
 
 use crate::cdp::CdpClient;
 use crate::config::{EngineMode, JobProfile};
 use crate::error::{Result, TabloomError};
-use crate::logger::{LogBuffer, LogLevel};
-use crate::proxy::ProxySelector;
+use crate::logger::{lock_unpoisoned, LogBuffer, LogLevel};
+use crate::proxy::{redact_url_credentials, ProxySelector};
 
+#[cfg(target_os = "android")]
 const DEFAULT_USER_AGENT: &str = "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36 Tabloom/2.0";
+#[cfg(not(target_os = "android"))]
+const DEFAULT_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Tabloom/2.0";
 
 #[cfg(target_os = "android")]
 const MAX_IN_FLIGHT_SOCKETS: usize = 48;
@@ -28,8 +32,11 @@ const MAX_IDLE_PER_HOST: usize = 16;
 const MAX_IDLE_PER_HOST: usize = 64;
 
 const DNS_CACHE_TTL_SECS: u64 = 120;
+const DNS_STALE_GRACE_SECS: u64 = 10;
+const MAX_DNS_CACHE_ENTRIES: usize = 1024;
 const HTTP_MAX_RETRIES: u32 = 4;
 const RETRY_BACKOFF_MS: [u64; 4] = [80, 200, 500, 1_000];
+const MAX_BODY_DRAIN_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -67,16 +74,23 @@ pub struct EngineSnapshot {
     pub workers: Vec<WorkerSnapshot>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum ControlSignal {
     Run,
     Pause,
     Stop,
 }
 
+#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
+enum CycleOutcome {
+    Completed(Option<u16>),
+    Stopped,
+}
+
 struct ActiveRun {
     control_tx: watch::Sender<ControlSignal>,
-    handles: Vec<JoinHandle<()>>,
+    handles: Mutex<Vec<JoinHandle<()>>>,
+    workers_ref: Arc<Mutex<Vec<WorkerSnapshot>>>,
 }
 
 /// Singleflight TTL DNS cache backed by OS `lookup_host` (Android `dnsproxyd`-safe).
@@ -85,7 +99,7 @@ type DnsCacheMap = HashMap<String, (Instant, Vec<SocketAddr>)>;
 
 struct CachedDnsResolver {
     cache: Arc<Mutex<DnsCacheMap>>,
-    in_flight: Arc<AsyncMutex<()>>,
+    host_locks: Arc<Mutex<HashMap<String, Arc<AsyncMutex<()>>>>>,
     ttl: Duration,
 }
 
@@ -93,9 +107,21 @@ impl CachedDnsResolver {
     fn new(ttl: Duration) -> Self {
         Self {
             cache: Arc::new(Mutex::new(HashMap::new())),
-            in_flight: Arc::new(AsyncMutex::new(())),
+            host_locks: Arc::new(Mutex::new(HashMap::new())),
             ttl,
         }
+    }
+
+    fn lock_for_host(&self, host: &str) -> Arc<AsyncMutex<()>> {
+        let mut locks = lock_unpoisoned(&self.host_locks);
+        if locks.len() > MAX_DNS_CACHE_ENTRIES {
+            locks.retain(|_, v| Arc::strong_count(v) > 1);
+        }
+        Arc::clone(
+            locks
+                .entry(host.to_string())
+                .or_insert_with(|| Arc::new(AsyncMutex::new(()))),
+        )
     }
 
     fn lookup_fresh(
@@ -103,7 +129,7 @@ impl CachedDnsResolver {
         host: &str,
         ttl: Duration,
     ) -> Option<Vec<SocketAddr>> {
-        let guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
+        let guard = lock_unpoisoned(cache);
         guard.get(host).and_then(|(ts, addrs)| {
             if ts.elapsed() < ttl {
                 Some(addrs.clone())
@@ -112,11 +138,47 @@ impl CachedDnsResolver {
             }
         })
     }
+
+    fn insert_bounded(
+        cache: &Mutex<DnsCacheMap>,
+        host: String,
+        ts: Instant,
+        addrs: Vec<SocketAddr>,
+        ttl: Duration,
+    ) {
+        let mut guard = lock_unpoisoned(cache);
+        if guard.len() >= MAX_DNS_CACHE_ENTRIES && !guard.contains_key(&host) {
+            guard.retain(|_, (entry_ts, _)| entry_ts.elapsed() < ttl);
+            if guard.len() >= MAX_DNS_CACHE_ENTRIES {
+                let oldest = guard
+                    .iter()
+                    .min_by_key(|(_, (entry_ts, _))| *entry_ts)
+                    .map(|(k, _)| k.clone())
+                    .unwrap_or_default();
+                guard.remove(&oldest);
+            }
+        }
+        guard.insert(host, (ts, addrs));
+    }
+}
+
+fn collect_non_empty_addrs(
+    host: &str,
+    mut addrs: Vec<SocketAddr>,
+) -> std::result::Result<Vec<SocketAddr>, Box<dyn StdError + Send + Sync>> {
+    if addrs.is_empty() {
+        return Err(Box::new(std::io::Error::new(
+            std::io::ErrorKind::AddrNotAvailable,
+            format!("DNS lookup returned no addresses for {host}"),
+        )) as Box<dyn StdError + Send + Sync>);
+    }
+    addrs.sort_by_key(|a| a.is_ipv6());
+    Ok(addrs)
 }
 
 impl reqwest::dns::Resolve for CachedDnsResolver {
     fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
-        let host = name.as_str().to_string();
+        let host = name.as_str().to_ascii_lowercase();
         if let Some(addrs) = Self::lookup_fresh(&self.cache, &host, self.ttl) {
             return Box::pin(async move {
                 let iter: reqwest::dns::Addrs = Box::new(addrs.into_iter());
@@ -125,32 +187,36 @@ impl reqwest::dns::Resolve for CachedDnsResolver {
         }
 
         let cache = Arc::clone(&self.cache);
-        let in_flight = Arc::clone(&self.in_flight);
+        let host_lock = self.lock_for_host(&host);
         let ttl = self.ttl;
         Box::pin(async move {
-            let _guard = in_flight.lock().await;
+            let _guard = host_lock.lock().await;
             if let Some(addrs) = Self::lookup_fresh(&cache, &host, ttl) {
                 let iter: reqwest::dns::Addrs = Box::new(addrs.into_iter());
                 return Ok(iter);
             }
 
-            match tokio::net::lookup_host((host.as_str(), 0)).await {
+            let lookup_res = tokio::net::lookup_host((host.clone(), 0)).await;
+            match lookup_res {
                 Ok(found) => {
-                    let mut addrs: Vec<SocketAddr> = found.collect();
-                    addrs.sort_by_key(|a| a.is_ipv6());
-                    cache
-                        .lock()
-                        .unwrap_or_else(PoisonError::into_inner)
-                        .insert(host.clone(), (Instant::now(), addrs.clone()));
+                    let addrs = collect_non_empty_addrs(&host, found.collect())?;
+                    Self::insert_bounded(&cache, host, Instant::now(), addrs.clone(), ttl);
                     let iter: reqwest::dns::Addrs = Box::new(addrs.into_iter());
                     Ok(iter)
                 }
                 Err(err) => {
                     let stale = {
-                        let guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
+                        let guard = lock_unpoisoned(&cache);
                         guard.get(&host).map(|(_, addrs)| addrs.clone())
                     };
                     if let Some(addrs) = stale {
+                        // Refresh stale entry with a short grace window to avoid thundering-herd retries.
+                        let grace_ts = Instant::now()
+                            .checked_sub(
+                                ttl.saturating_sub(Duration::from_secs(DNS_STALE_GRACE_SECS)),
+                            )
+                            .unwrap_or_else(Instant::now);
+                        Self::insert_bounded(&cache, host, grace_ts, addrs.clone(), ttl);
                         let iter: reqwest::dns::Addrs = Box::new(addrs.into_iter());
                         Ok(iter)
                     } else {
@@ -169,37 +235,53 @@ struct HttpClientPair {
     fallback_http1: reqwest::Client,
 }
 
-/// Reusable pooled HTTP clients (direct + pre-built per-proxy pairs) sharing a cached DNS resolver.
+/// Reusable pooled HTTP clients (direct or pre-built per-proxy pairs) sharing a cached DNS resolver.
 struct HttpClientPool {
-    direct: HttpClientPair,
+    direct: Option<HttpClientPair>,
     proxies: HashMap<String, HttpClientPair>,
 }
 
 impl HttpClientPool {
-    fn new(timeout_ms: u64, concurrency: usize, proxy_urls: &[String]) -> Self {
+    fn empty() -> Self {
+        Self {
+            direct: None,
+            proxies: HashMap::new(),
+        }
+    }
+
+    fn new(timeout_ms: u64, concurrency: usize, proxy_urls: &[String]) -> Result<Self> {
         let resolver = Arc::new(CachedDnsResolver::new(Duration::from_secs(
             DNS_CACHE_TTL_SECS,
         )));
         let pool_max = concurrency.clamp(1, MAX_IDLE_PER_HOST);
-        let direct = build_client_pair(timeout_ms, pool_max, None, &resolver);
+        let direct = if proxy_urls.is_empty() {
+            Some(build_client_pair(timeout_ms, pool_max, None, &resolver)?)
+        } else {
+            None
+        };
         let mut proxies = HashMap::new();
+        let per_proxy_pool = (pool_max / proxy_urls.len().max(1)).clamp(1, MAX_IDLE_PER_HOST);
         for p in proxy_urls {
-            proxies.entry(p.clone()).or_insert_with(|| {
-                let per_proxy_pool =
-                    (pool_max / proxy_urls.len().max(1)).clamp(4, MAX_IDLE_PER_HOST);
-                build_client_pair(timeout_ms, per_proxy_pool, Some(p.as_str()), &resolver)
-            });
+            if !proxies.contains_key(p) {
+                let pair =
+                    build_client_pair(timeout_ms, per_proxy_pool, Some(p.as_str()), &resolver)?;
+                proxies.insert(p.clone(), pair);
+            }
         }
-        Self { direct, proxies }
+        Ok(Self { direct, proxies })
     }
 
-    fn pair_for(&self, proxy: Option<&str>) -> &HttpClientPair {
+    fn pair_for(&self, proxy: Option<&str>) -> Result<&HttpClientPair> {
         match proxy {
-            Some(p) => self
-                .proxies
-                .get(p)
-                .expect("proxy client was pre-built during engine start"),
-            None => &self.direct,
+            Some(p) => self.proxies.get(p).ok_or_else(|| {
+                TabloomError::InvalidConfig(format!(
+                    "missing HTTP client for proxy '{}'",
+                    redact_url_credentials(p)
+                ))
+            }),
+            None => self.direct.as_ref().ok_or_else(|| {
+                TabloomError::InvalidConfig("direct HTTP client not initialized".to_string())
+            }),
         }
     }
 }
@@ -210,7 +292,7 @@ pub struct TabloomEngine {
     workers: Arc<Mutex<Vec<WorkerSnapshot>>>,
     engine_mode: Arc<Mutex<EngineMode>>,
     paused: Arc<Mutex<bool>>,
-    active_run: Mutex<Option<ActiveRun>>,
+    active_run: Mutex<Option<Arc<ActiveRun>>>,
 }
 
 impl TabloomEngine {
@@ -229,29 +311,19 @@ impl TabloomEngine {
     }
 
     pub fn is_running(&self) -> bool {
-        let guard = self
-            .active_run
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        guard
-            .as_ref()
-            .is_some_and(|run| run.handles.iter().any(|h| !h.is_finished()))
+        let guard = lock_unpoisoned(&self.active_run);
+        guard.as_ref().is_some_and(|run| {
+            let handles = lock_unpoisoned(&run.handles);
+            handles.iter().any(|h| !h.is_finished())
+                || lock_unpoisoned(&run.workers_ref)
+                    .iter()
+                    .any(|w| matches!(w.status, WorkerStatus::Running | WorkerStatus::Paused))
+        })
     }
 
     pub fn start(&self, profile: JobProfile) -> Result<()> {
         profile.validate()?;
         let proxy_selector = ProxySelector::from_config(&profile.proxy_pool)?.map(Arc::new);
-
-        let mut run_guard = self
-            .active_run
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if run_guard
-            .as_ref()
-            .is_some_and(|r| r.handles.iter().any(|h| !h.is_finished()))
-        {
-            return Err(TabloomError::AlreadyRunning);
-        }
 
         if matches!(
             profile.engine_mode,
@@ -263,11 +335,27 @@ impl TabloomEngine {
             ));
         }
 
-        *self
-            .engine_mode
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner) = profile.engine_mode;
-        *self.paused.lock().unwrap_or_else(PoisonError::into_inner) = false;
+        let http_pool = if profile.engine_mode == EngineMode::HttpTurbo {
+            let active_proxies = proxy_selector
+                .as_deref()
+                .map(ProxySelector::proxies)
+                .unwrap_or(&[]);
+            let (t, c) = (profile.timing.timeout_ms, profile.concurrency);
+            Arc::new(HttpClientPool::new(t, c, active_proxies)?)
+        } else {
+            Arc::new(HttpClientPool::empty())
+        };
+
+        let mut run_guard = lock_unpoisoned(&self.active_run);
+        if run_guard
+            .as_ref()
+            .is_some_and(|r| lock_unpoisoned(&r.handles).iter().any(|h| !h.is_finished()))
+        {
+            return Err(TabloomError::AlreadyRunning);
+        }
+
+        *lock_unpoisoned(&self.engine_mode) = profile.engine_mode;
+        *lock_unpoisoned(&self.paused) = false;
 
         let initial_workers: Vec<WorkerSnapshot> = (0..profile.concurrency)
             .map(|id| WorkerSnapshot {
@@ -282,7 +370,8 @@ impl TabloomEngine {
                 proxy_used: None,
             })
             .collect();
-        *self.workers.lock().unwrap_or_else(PoisonError::into_inner) = initial_workers;
+        let workers_ref = Arc::new(Mutex::new(initial_workers.clone()));
+        *lock_unpoisoned(&self.workers) = initial_workers;
 
         let (control_tx, control_rx) = watch::channel(ControlSignal::Run);
         let shared_profile = Arc::new(profile);
@@ -297,221 +386,180 @@ impl TabloomEngine {
             ),
         );
 
-        let http_pool = if shared_profile.engine_mode == EngineMode::HttpTurbo {
-            let active_proxies: &[String] = if proxy_selector.is_some() {
-                &shared_profile.proxy_pool.proxies
-            } else {
-                &[]
-            };
-            Some(Arc::new(HttpClientPool::new(
-                shared_profile.timing.timeout_ms,
-                shared_profile.concurrency,
-                active_proxies,
-            )))
-        } else {
-            None
-        };
-
         let in_flight_gate = Arc::new(Semaphore::new(
             shared_profile.concurrency.clamp(1, MAX_IN_FLIGHT_SOCKETS),
         ));
 
         for worker_id in 0..shared_profile.concurrency {
             let prof = Arc::clone(&shared_profile);
-            let workers_ref = Arc::clone(&self.workers);
+            let run_workers = Arc::clone(&workers_ref);
             let logs_ref = self.logs.clone();
             let proxy_sel = proxy_selector.clone();
-            let mut rx = control_rx.clone();
+            let rx = control_rx.clone();
             let pool_ref = http_pool.clone();
             let gate = Arc::clone(&in_flight_gate);
 
-            let handle = tokio::spawn(async move {
-                // Gentle stagger at high concurrency avoids SYN/DNS thundering herd on launch.
-                if prof.concurrency > 32 {
-                    let stagger_ms = ((worker_id % 32) as u64) * 3;
-                    if stagger_ms > 0
-                        && !wait_or_stop(&mut rx, stagger_ms, &workers_ref, worker_id).await
-                    {
-                        return;
-                    }
-                }
-
-                let mut cycle: u64 = 0;
-                let mut total_latency_ms: f64 = 0.0;
-                let mut successes: u64 = 0;
-
-                loop {
-                    if !check_control_signal(&mut rx, &workers_ref, worker_id).await {
-                        break;
-                    }
-
-                    let target_url = prof.url_for(worker_id, cycle).to_string();
-                    let ua = prof.user_agent_for(worker_id).map(String::from);
-                    let proxy_str = proxy_sel
-                        .as_ref()
-                        .map(|s| s.select(worker_id, cycle).to_string());
-
-                    let started = Instant::now();
-                    let step_result: Result<Option<u16>> = match prof.engine_mode {
-                        EngineMode::HttpTurbo => {
-                            let pair = pool_ref
-                                .as_ref()
-                                .expect("http_pool is initialized for HttpTurbo")
-                                .pair_for(proxy_str.as_deref());
-                            execute_http_cycle(
-                                pair,
-                                &gate,
-                                &mut rx,
-                                worker_id,
-                                &target_url,
-                                ua.as_deref(),
-                            )
-                            .await
-                        }
-                        EngineMode::PooledCdp | EngineMode::DedicatedWindow => {
-                            let ws_url = prof.cdp_endpoint.as_deref().unwrap_or_default();
-                            let client = CdpClient::new(ws_url, prof.timing.timeout_ms);
-                            client
-                                .run_isolated_tab_cycle(
-                                    &target_url,
-                                    proxy_str.as_deref(),
-                                    ua.as_deref(),
-                                    &prof.resource_block,
-                                    &prof.recipe,
-                                )
-                                .await
-                                .map(|()| Some(200))
-                        }
-                    };
-                    let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
-                    cycle += 1;
-
-                    match step_result {
-                        Ok(code) => {
-                            successes += 1;
-                            total_latency_ms += elapsed_ms;
-                            let avg = total_latency_ms / successes as f64;
-                            record_worker_success(
-                                &workers_ref,
-                                worker_id,
-                                &target_url,
-                                cycle,
-                                code,
-                                avg,
-                                proxy_str,
-                            );
-                        }
-                        Err(err) => {
-                            logs_ref.push(
-                                LogLevel::Error,
-                                Some(worker_id),
-                                format!("Cycle {cycle} failed on {target_url}: {err}"),
-                            );
-                            record_worker_error(
-                                &workers_ref,
-                                worker_id,
-                                &target_url,
-                                cycle,
-                                proxy_str,
-                            );
-                        }
-                    }
-
-                    if prof.iterations > 0 && cycle >= prof.iterations {
-                        set_worker_status(&workers_ref, worker_id, WorkerStatus::Completed);
-                        break;
-                    }
-
-                    let delay = prof.timing.effective_delay_ms(worker_id, cycle);
-                    if delay > 0 && !wait_or_stop(&mut rx, delay, &workers_ref, worker_id).await {
-                        break;
-                    }
-                }
-            });
+            let handle = tokio::spawn(run_worker_loop(
+                worker_id,
+                prof,
+                run_workers,
+                logs_ref,
+                proxy_sel,
+                rx,
+                pool_ref,
+                gate,
+            ));
             handles.push(handle);
         }
 
-        *run_guard = Some(ActiveRun {
+        *run_guard = Some(Arc::new(ActiveRun {
             control_tx,
-            handles,
-        });
+            handles: Mutex::new(handles),
+            workers_ref,
+        }));
         Ok(())
     }
 
     pub fn pause(&self) -> Result<()> {
-        let guard = self
-            .active_run
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut guard = lock_unpoisoned(&self.active_run);
         let run = guard.as_ref().ok_or(TabloomError::NotRunning)?;
-        let _ = run.control_tx.send(ControlSignal::Pause);
-        *self.paused.lock().unwrap_or_else(PoisonError::into_inner) = true;
+        let any_active = lock_unpoisoned(&run.handles)
+            .iter()
+            .any(|h| !h.is_finished())
+            || lock_unpoisoned(&run.workers_ref)
+                .iter()
+                .any(|w| matches!(w.status, WorkerStatus::Running | WorkerStatus::Paused));
+        if !any_active {
+            *guard = None;
+            return Err(TabloomError::NotRunning);
+        }
+        run.control_tx.send_if_modified(|sig| {
+            if *sig == ControlSignal::Pause {
+                false
+            } else {
+                *sig = ControlSignal::Pause;
+                true
+            }
+        });
+        *lock_unpoisoned(&self.paused) = true;
         self.logs.push(LogLevel::Info, None, "Engine paused");
         Ok(())
     }
 
     pub fn resume(&self) -> Result<()> {
-        let guard = self
-            .active_run
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
+        let mut guard = lock_unpoisoned(&self.active_run);
         let run = guard.as_ref().ok_or(TabloomError::NotRunning)?;
-        let _ = run.control_tx.send(ControlSignal::Run);
-        *self.paused.lock().unwrap_or_else(PoisonError::into_inner) = false;
+        let any_active = lock_unpoisoned(&run.handles)
+            .iter()
+            .any(|h| !h.is_finished())
+            || lock_unpoisoned(&run.workers_ref)
+                .iter()
+                .any(|w| matches!(w.status, WorkerStatus::Running | WorkerStatus::Paused));
+        if !any_active {
+            *guard = None;
+            return Err(TabloomError::NotRunning);
+        }
+        run.control_tx.send_if_modified(|sig| {
+            if *sig == ControlSignal::Run {
+                false
+            } else {
+                *sig = ControlSignal::Run;
+                true
+            }
+        });
+        *lock_unpoisoned(&self.paused) = false;
         self.logs.push(LogLevel::Info, None, "Engine resumed");
         Ok(())
     }
 
     /// Immediate emergency stop: signals all workers and aborts remaining tasks cleanly.
-    pub async fn stop(&self) -> Result<()> {
-        let active = {
-            let mut guard = self
-                .active_run
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
+    pub fn stop(
+        &self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send + '_>> {
+        Box::pin(self.stop_inner())
+    }
+
+    async fn stop_inner(&self) -> Result<()> {
+        let run = {
+            let mut guard = lock_unpoisoned(&self.active_run);
             guard.take()
-        };
-        let run = active.ok_or(TabloomError::NotRunning)?;
+        }
+        .ok_or(TabloomError::NotRunning)?;
+
+        let any_unfinished = lock_unpoisoned(&run.handles)
+            .iter()
+            .any(|h| !h.is_finished())
+            || lock_unpoisoned(&run.workers_ref)
+                .iter()
+                .any(|w| matches!(w.status, WorkerStatus::Running | WorkerStatus::Paused));
+        if !any_unfinished {
+            return Err(TabloomError::NotRunning);
+        }
+
         let _ = run.control_tx.send(ControlSignal::Stop);
-        *self.paused.lock().unwrap_or_else(PoisonError::into_inner) = false;
+        *lock_unpoisoned(&self.paused) = false;
         tokio::time::sleep(Duration::from_millis(15)).await;
-        for h in run.handles {
+        let handles = std::mem::take(&mut *lock_unpoisoned(&run.handles));
+        for h in handles {
             h.abort();
             let _ = h.await;
         }
         {
-            let mut wguard = self.workers.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut wguard = lock_unpoisoned(&run.workers_ref);
             for w in wguard.iter_mut() {
                 if matches!(w.status, WorkerStatus::Running | WorkerStatus::Paused) {
                     w.status = WorkerStatus::Stopped;
                 }
             }
         }
+        self.sync_workers_snapshot(&run.workers_ref);
         self.logs
             .push(LogLevel::Warn, None, "Emergency stop executed");
         Ok(())
     }
 
-    /// Wait for all finite-iteration workers to complete naturally.
-    pub async fn wait_for_completion(&self) {
-        let handles = {
-            let mut guard = self
-                .active_run
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            guard.take().map(|r| r.handles).unwrap_or_default()
+    /// Wait for all finite-iteration workers to complete naturally without dropping `control_tx`.
+    pub fn wait_for_completion(
+        &self,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + '_>> {
+        Box::pin(self.wait_for_completion_inner())
+    }
+
+    async fn wait_for_completion_inner(&self) {
+        let run = {
+            let guard = lock_unpoisoned(&self.active_run);
+            guard.clone()
         };
+        let Some(run) = run else {
+            return;
+        };
+        let _keepalive = run.control_tx.clone();
+        let handles = std::mem::take(&mut *lock_unpoisoned(&run.handles));
         for h in handles {
             let _ = h.await;
         }
+        self.sync_workers_snapshot(&run.workers_ref);
+        let mut guard = lock_unpoisoned(&self.active_run);
+        if guard.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &run)) {
+            *guard = None;
+        }
+    }
+
+    fn sync_workers_snapshot(&self, run_workers: &Arc<Mutex<Vec<WorkerSnapshot>>>) {
+        let snapshot = lock_unpoisoned(run_workers).clone();
+        *lock_unpoisoned(&self.workers) = snapshot;
     }
 
     pub fn snapshot(&self) -> EngineSnapshot {
-        let workers = self
-            .workers
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
+        let workers = {
+            let active_workers_ref = lock_unpoisoned(&self.active_run)
+                .as_ref()
+                .map(|r| Arc::clone(&r.workers_ref));
+            match active_workers_ref {
+                Some(wref) => lock_unpoisoned(&wref).clone(),
+                None => lock_unpoisoned(&self.workers).clone(),
+            }
+        };
         let active_workers = workers
             .iter()
             .filter(|w| matches!(w.status, WorkerStatus::Running | WorkerStatus::Paused))
@@ -520,16 +568,125 @@ impl TabloomEngine {
         let total_errors = workers.iter().map(|w| w.errors).sum();
         EngineSnapshot {
             running: self.is_running(),
-            paused: *self.paused.lock().unwrap_or_else(PoisonError::into_inner),
-            engine_mode: *self
-                .engine_mode
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner),
+            paused: *lock_unpoisoned(&self.paused),
+            engine_mode: *lock_unpoisoned(&self.engine_mode),
             total_workers: workers.len(),
             active_workers,
             completed_cycles,
             total_errors,
             workers,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_worker_loop(
+    worker_id: usize,
+    prof: Arc<JobProfile>,
+    workers_ref: Arc<Mutex<Vec<WorkerSnapshot>>>,
+    logs_ref: LogBuffer,
+    proxy_sel: Option<Arc<ProxySelector>>,
+    mut rx: watch::Receiver<ControlSignal>,
+    pool_ref: Arc<HttpClientPool>,
+    gate: Arc<Semaphore>,
+) {
+    // Gentle stagger at high concurrency avoids SYN/DNS thundering herd on launch.
+    if prof.concurrency > 32 {
+        let stagger_ms = ((worker_id % 32) as u64) * 3;
+        if stagger_ms > 0 && !wait_or_stop(&mut rx, stagger_ms, &workers_ref, worker_id).await {
+            return;
+        }
+    }
+
+    let mut cycle: u64 = 0;
+    let mut total_latency_ms: f64 = 0.0;
+    let mut successes: u64 = 0;
+
+    loop {
+        if !check_control_signal(&mut rx, &workers_ref, worker_id).await {
+            break;
+        }
+
+        let target_url = prof.url_for(worker_id, cycle).to_string();
+        let safe_target_url = redact_url_credentials(&target_url);
+        let ua = prof.user_agent_for(worker_id).map(String::from);
+        let proxy_str = proxy_sel
+            .as_ref()
+            .map(|s| s.select(worker_id, cycle).to_string());
+        let safe_proxy = proxy_str.as_deref().map(redact_url_credentials);
+
+        let started = Instant::now();
+        let step_result: Result<CycleOutcome> = match prof.engine_mode {
+            EngineMode::HttpTurbo => {
+                execute_http_turbo_step(
+                    &pool_ref,
+                    proxy_str.as_deref(),
+                    &gate,
+                    &mut rx,
+                    worker_id,
+                    cycle,
+                    &target_url,
+                    ua.as_deref(),
+                    prof.timing.timeout_ms,
+                )
+                .await
+            }
+            EngineMode::PooledCdp | EngineMode::DedicatedWindow => {
+                let ws_url = prof.cdp_endpoint.as_deref().unwrap_or_default();
+                let client = CdpClient::new(ws_url, prof.timing.timeout_ms);
+                client
+                    .run_isolated_tab_cycle(
+                        &target_url,
+                        proxy_str.as_deref(),
+                        ua.as_deref(),
+                        &prof.resource_block,
+                        &prof.recipe,
+                    )
+                    .await
+                    .map(|()| CycleOutcome::Completed(Some(200)))
+            }
+        };
+        let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
+
+        match step_result {
+            Ok(CycleOutcome::Stopped) => {
+                set_worker_status(&workers_ref, worker_id, WorkerStatus::Stopped);
+                break;
+            }
+            Ok(CycleOutcome::Completed(code)) => {
+                cycle += 1;
+                successes += 1;
+                total_latency_ms += elapsed_ms;
+                let avg = total_latency_ms / successes as f64;
+                record_worker_success(
+                    &workers_ref,
+                    worker_id,
+                    &safe_target_url,
+                    cycle,
+                    code,
+                    avg,
+                    safe_proxy,
+                );
+            }
+            Err(err) => {
+                cycle += 1;
+                logs_ref.push(
+                    LogLevel::Error,
+                    Some(worker_id),
+                    format!("Cycle {cycle} failed on {safe_target_url}: {err}"),
+                );
+                record_worker_error(&workers_ref, worker_id, &safe_target_url, cycle, safe_proxy);
+            }
+        }
+
+        if prof.iterations > 0 && cycle >= prof.iterations {
+            set_worker_status(&workers_ref, worker_id, WorkerStatus::Completed);
+            break;
+        }
+
+        let delay = prof.timing.effective_delay_ms(worker_id, cycle);
+        if delay > 0 && !wait_or_stop(&mut rx, delay, &workers_ref, worker_id).await {
+            break;
         }
     }
 }
@@ -549,12 +706,18 @@ fn build_client_pair(
     pool_max: usize,
     proxy_url: Option<&str>,
     resolver: &Arc<CachedDnsResolver>,
-) -> HttpClientPair {
-    let primary = build_http_client(timeout_ms, pool_max, proxy_url, resolver, false);
-    let fallback_http1 = build_http_client(timeout_ms, 0, proxy_url, resolver, true);
-    HttpClientPair {
+) -> Result<HttpClientPair> {
+    let primary = build_http_client(timeout_ms, pool_max, proxy_url, resolver, false)?;
+    let fallback_http1 = build_http_client(timeout_ms, 0, proxy_url, resolver, true)?;
+    Ok(HttpClientPair {
         primary,
         fallback_http1,
+    })
+}
+
+impl From<reqwest::Error> for TabloomError {
+    fn from(err: reqwest::Error) -> Self {
+        Self::Network(format_error_chain(&err))
     }
 }
 
@@ -564,7 +727,7 @@ fn build_http_client(
     proxy_url: Option<&str>,
     resolver: &Arc<CachedDnsResolver>,
     http1_only: bool,
-) -> reqwest::Client {
+) -> Result<reqwest::Client> {
     let connect_ms = timeout_ms.min(10_000);
     let mut builder = reqwest::Client::builder()
         .dns_resolver(Arc::clone(resolver))
@@ -587,12 +750,10 @@ fn build_http_client(
     }
     if let Some(p) = proxy_url {
         let proxy_obj = reqwest::Proxy::all(p)
-            .expect("proxy URL was pre-validated by ProxySelector::from_config");
+            .map_err(|e| TabloomError::InvalidProxy(redact_url_credentials(p), e.to_string()))?;
         builder = builder.proxy(proxy_obj);
     }
-    builder
-        .build()
-        .expect("reqwest Client builder is infallible with valid timeout and proxy")
+    Ok(builder.build()?)
 }
 
 async fn check_control_signal(
@@ -600,21 +761,30 @@ async fn check_control_signal(
     workers_ref: &Arc<Mutex<Vec<WorkerSnapshot>>>,
     worker_id: usize,
 ) -> bool {
-    let sig = *rx.borrow();
-    match sig {
-        ControlSignal::Run => true,
-        ControlSignal::Stop => {
-            set_worker_status(workers_ref, worker_id, WorkerStatus::Stopped);
-            false
-        }
-        ControlSignal::Pause => {
-            set_worker_status(workers_ref, worker_id, WorkerStatus::Paused);
-            if rx.changed().await.is_ok() && *rx.borrow() == ControlSignal::Run {
-                set_worker_status(workers_ref, worker_id, WorkerStatus::Running);
-                true
-            } else {
+    loop {
+        let sig = *rx.borrow_and_update();
+        match sig {
+            ControlSignal::Run => {
+                return true;
+            }
+            ControlSignal::Stop => {
                 set_worker_status(workers_ref, worker_id, WorkerStatus::Stopped);
-                false
+                return false;
+            }
+            ControlSignal::Pause => {
+                set_worker_status(workers_ref, worker_id, WorkerStatus::Paused);
+                let next = rx
+                    .changed()
+                    .await
+                    .map_or(ControlSignal::Stop, |()| *rx.borrow_and_update());
+                if next == ControlSignal::Run {
+                    set_worker_status(workers_ref, worker_id, WorkerStatus::Running);
+                    return true;
+                }
+                if next == ControlSignal::Stop {
+                    set_worker_status(workers_ref, worker_id, WorkerStatus::Stopped);
+                    return false;
+                }
             }
         }
     }
@@ -626,12 +796,23 @@ async fn wait_or_stop(
     workers_ref: &Arc<Mutex<Vec<WorkerSnapshot>>>,
     worker_id: usize,
 ) -> bool {
-    match tokio::time::timeout(Duration::from_millis(delay_ms), rx.changed()).await {
-        Ok(Ok(())) if *rx.borrow() == ControlSignal::Stop => {
-            set_worker_status(workers_ref, worker_id, WorkerStatus::Stopped);
-            false
+    let deadline = TokioInstant::now() + Duration::from_millis(delay_ms);
+    loop {
+        match timeout_at(deadline, rx.changed()).await {
+            Ok(res) => match res.map(|()| *rx.borrow_and_update()) {
+                Ok(ControlSignal::Run) => {}
+                Ok(ControlSignal::Pause) => {
+                    if !check_control_signal(rx, workers_ref, worker_id).await {
+                        return false;
+                    }
+                }
+                Ok(ControlSignal::Stop) | Err(_) => {
+                    set_worker_status(workers_ref, worker_id, WorkerStatus::Stopped);
+                    return false;
+                }
+            },
+            Err(_) => return true,
         }
-        _ => true,
     }
 }
 
@@ -644,7 +825,7 @@ fn record_worker_success(
     avg_latency_ms: f64,
     proxy_used: Option<String>,
 ) {
-    let mut guard = workers.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut guard = lock_unpoisoned(workers);
     let w = &mut guard[worker_id];
     w.status = WorkerStatus::Running;
     w.url = url.to_string();
@@ -661,7 +842,7 @@ fn record_worker_error(
     cycle: u64,
     proxy_used: Option<String>,
 ) {
-    let mut guard = workers.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut guard = lock_unpoisoned(workers);
     let w = &mut guard[worker_id];
     w.url = url.to_string();
     w.cycle = cycle;
@@ -675,7 +856,7 @@ fn set_worker_status(
     worker_id: usize,
     status: WorkerStatus,
 ) {
-    let mut guard = workers.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut guard = lock_unpoisoned(workers);
     guard[worker_id].status = status;
 }
 
@@ -690,59 +871,116 @@ fn format_error_chain(err: &reqwest::Error) -> String {
     out
 }
 
-fn retry_backoff_ms(attempt: u32, worker_id: usize) -> u64 {
-    let base = RETRY_BACKOFF_MS[(attempt as usize).min(RETRY_BACKOFF_MS.len() - 1)];
-    let jitter = ((worker_id as u64).wrapping_mul(17)) % 40;
-    base + jitter
+fn is_retryable_error(err: &reqwest::Error) -> bool {
+    err.is_connect() || err.is_timeout() || err.is_request() || err.is_body()
 }
 
+fn retry_backoff_ms(attempt: u32, worker_id: usize, cycle: u64) -> u64 {
+    let base = RETRY_BACKOFF_MS[(attempt as usize).min(RETRY_BACKOFF_MS.len() - 1)];
+    let mix = ((worker_id as u64).wrapping_mul(17)).wrapping_add(cycle.wrapping_mul(31));
+    let jitter_span = (base / 4).max(1);
+    base + (mix % jitter_span)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn execute_http_turbo_step(
+    pool_ref: &HttpClientPool,
+    proxy: Option<&str>,
+    gate: &Semaphore,
+    rx: &mut watch::Receiver<ControlSignal>,
+    worker_id: usize,
+    cycle: u64,
+    target_url: &str,
+    user_agent: Option<&str>,
+    timeout_ms: u64,
+) -> Result<CycleOutcome> {
+    let pair = pool_ref.pair_for(proxy)?;
+    execute_http_cycle(
+        pair, gate, rx, worker_id, cycle, target_url, user_agent, timeout_ms,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn execute_http_cycle(
     pair: &HttpClientPair,
     gate: &Semaphore,
     rx: &mut watch::Receiver<ControlSignal>,
     worker_id: usize,
+    cycle: u64,
     url: &str,
     user_agent: Option<&str>,
-) -> Result<Option<u16>> {
+    timeout_ms: u64,
+) -> Result<CycleOutcome> {
+    let cycle_deadline = TokioInstant::now() + Duration::from_millis(timeout_ms.max(1));
     let mut attempt: u32 = 0;
+
     loop {
-        let send_res = {
+        let now = TokioInstant::now();
+        if now >= cycle_deadline {
+            return Err(TabloomError::Network("cycle deadline exceeded".to_string()));
+        }
+        let remaining = cycle_deadline.saturating_duration_since(now);
+
+        let attempt_res: std::result::Result<u16, reqwest::Error> = {
             let _permit = gate
                 .acquire()
                 .await
-                .expect("in-flight semaphore is never closed during active run");
+                .map_err(|_| TabloomError::Network("in-flight semaphore closed".to_string()))?;
             // Attempts 0..2 use pooled HTTP/2+HTTP/1.1; retries >= 2 fall back to a fresh HTTP/1.1 socket.
             let client = if attempt < 2 {
                 &pair.primary
             } else {
                 &pair.fallback_http1
             };
-            let mut req = client.get(url);
+            let mut req = client.get(url).timeout(remaining);
             if let Some(ua) = user_agent {
                 req = req.header(reqwest::header::USER_AGENT, ua);
             }
-            req.send().await
+            match req.send().await {
+                Ok(mut resp) => {
+                    let status = resp.status().as_u16();
+                    let mut drained: usize = 0;
+                    loop {
+                        match resp.chunk().await {
+                            Ok(Some(chunk)) => {
+                                drained = drained.saturating_add(chunk.len());
+                                if drained >= MAX_BODY_DRAIN_BYTES {
+                                    break;
+                                }
+                            }
+                            Ok(None) => break,
+                            Err(e) => return Err(TabloomError::Network(format_error_chain(&e))),
+                        }
+                    }
+                    Ok(status)
+                }
+                Err(e) => Err(e),
+            }
         };
 
-        match send_res {
-            Ok(resp) => {
-                let status = resp.status().as_u16();
-                // Drain body so hyper can return the TCP/HTTP2 socket to the keep-alive pool.
-                let _ = resp.bytes().await;
-                return Ok(Some(status));
-            }
+        match attempt_res {
+            Ok(status) => return Ok(CycleOutcome::Completed(Some(status))),
             Err(err) => {
-                if attempt < HTTP_MAX_RETRIES {
-                    let backoff = retry_backoff_ms(attempt, worker_id);
+                if attempt < HTTP_MAX_RETRIES && is_retryable_error(&err) {
+                    let backoff = retry_backoff_ms(attempt, worker_id, cycle);
                     attempt += 1;
-                    match tokio::time::timeout(Duration::from_millis(backoff), rx.changed()).await {
-                        Ok(Ok(())) if *rx.borrow() == ControlSignal::Stop => {
-                            return Err(TabloomError::Network(format_error_chain(&err)));
+                    let sleep_until =
+                        (TokioInstant::now() + Duration::from_millis(backoff)).min(cycle_deadline);
+                    loop {
+                        match timeout_at(sleep_until, rx.changed()).await {
+                            Ok(Ok(())) => {
+                                if *rx.borrow_and_update() == ControlSignal::Stop {
+                                    return Ok(CycleOutcome::Stopped);
+                                }
+                            }
+                            Ok(Err(_)) => return Ok(CycleOutcome::Stopped),
+                            Err(_) => break,
                         }
-                        _ => continue,
                     }
+                    continue;
                 }
-                return Err(TabloomError::Network(format_error_chain(&err)));
+                return Err(err.into());
             }
         }
     }
@@ -783,9 +1021,11 @@ mod tests {
         assert!(!check_control_signal(&mut rx2, &workers, 0).await);
         drop_task.await.unwrap();
 
-        // Pause followed by Resume (Run)
+        // Pause followed by duplicate Pause then Resume (Run) -> must NOT exit on duplicate Pause!
         let (tx_res, mut rx_res) = watch::channel(ControlSignal::Pause);
         let resume_task = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            let _ = tx_res.send(ControlSignal::Pause);
             tokio::time::sleep(Duration::from_millis(10)).await;
             let _ = tx_res.send(ControlSignal::Run);
         });
@@ -797,13 +1037,16 @@ mod tests {
         let (_tx_norm, mut rx_norm) = watch::channel(ControlSignal::Run);
         assert!(wait_or_stop(&mut rx_norm, 5, &workers, 0).await);
 
-        // wait_or_stop interrupted by Pause (continues loop)
+        // wait_or_stop interrupted by Pause then Resume
         let (tx_p, mut rx_p) = watch::channel(ControlSignal::Run);
+        let _tx_p_keep = tx_p.clone();
         let pause_task = tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            tokio::time::sleep(Duration::from_millis(5)).await;
             let _ = tx_p.send(ControlSignal::Pause);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            let _ = tx_p.send(ControlSignal::Run);
         });
-        assert!(wait_or_stop(&mut rx_p, 5_000, &workers, 0).await);
+        assert!(wait_or_stop(&mut rx_p, 40, &workers, 0).await);
         pause_task.await.unwrap();
 
         // wait_or_stop interrupted by Stop
@@ -815,15 +1058,21 @@ mod tests {
         assert!(!wait_or_stop(&mut rx3, 5_000, &workers, 0).await);
         assert_eq!(workers.lock().unwrap()[0].status, WorkerStatus::Stopped);
         stop_task.await.unwrap();
+
+        // wait_or_stop with dropped sender returns false
+        let (tx4, mut rx4) = watch::channel(ControlSignal::Run);
+        drop(tx4);
+        assert!(!wait_or_stop(&mut rx4, 5_000, &workers, 0).await);
     }
 
     #[tokio::test]
     async fn test_cached_dns_resolver_singleflight_and_stale_fallback() {
         let resolver = Arc::new(CachedDnsResolver::new(Duration::from_secs(60)));
 
-        // Deterministic double-checked cache hit after waiting on singleflight lock
-        let lock_guard = resolver.in_flight.lock().await;
-        let waiting_fut = resolver.resolve(Name::from_str("localhost").unwrap());
+        // Deterministic double-checked cache hit after waiting on per-host singleflight lock
+        let host_lock = resolver.lock_for_host("localhost");
+        let lock_guard = host_lock.lock().await;
+        let waiting_fut = resolver.resolve(Name::from_str("LOCALHOST").unwrap());
         let addr_seed: SocketAddr = "127.0.0.1:0".parse().unwrap();
         resolver
             .cache
@@ -841,9 +1090,7 @@ mod tests {
             .await
             .unwrap()
             .collect();
-        let addrs2 = addrs1.clone();
         assert!(!addrs1.is_empty());
-        assert_eq!(addrs1, addrs2);
 
         // Fast-path fresh cache hit
         let addrs3: Vec<SocketAddr> = resolver
@@ -883,39 +1130,42 @@ mod tests {
         let resolver = Arc::new(CachedDnsResolver::new(Duration::from_secs(60)));
         let gate = Semaphore::new(4);
 
-        // Exhaust all retries against closed port
-        let fail_pair = build_client_pair(150, 4, None, &resolver);
+        // Exhaust all retries / deadline against closed port
+        let fail_pair = build_client_pair(200, 4, None, &resolver).unwrap();
         let (_tx_fail, mut rx_fail) = watch::channel(ControlSignal::Run);
         let err = execute_http_cycle(
             &fail_pair,
             &gate,
             &mut rx_fail,
             1,
+            0,
             "http://127.0.0.1:1",
             None,
+            200,
         )
         .await
         .unwrap_err();
         assert!(err.to_string().contains("network error:"));
-        assert!(err.to_string().contains(':'));
 
-        // Emergency stop during retry backoff aborts immediately
+        // Emergency stop during retry backoff returns CycleOutcome::Stopped cleanly
         let (tx_stop, mut rx_stop) = watch::channel(ControlSignal::Run);
         let stopper = tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(25)).await;
             let _ = tx_stop.send(ControlSignal::Stop);
         });
-        let stop_err = execute_http_cycle(
+        let outcome = execute_http_cycle(
             &fail_pair,
             &gate,
             &mut rx_stop,
             2,
+            0,
             "http://127.0.0.1:1",
             None,
+            2_000,
         )
         .await
-        .unwrap_err();
-        assert!(stop_err.to_string().contains("network error:"));
+        .unwrap();
+        assert!(matches!(outcome, CycleOutcome::Stopped));
         stopper.await.unwrap();
 
         // Flaky server: drops first 2 connections (primary), succeeds on 3rd (fallback_http1).
@@ -941,20 +1191,410 @@ mod tests {
             }
         });
 
-        let retry_pair = build_client_pair(2_000, 4, None, &resolver);
+        let retry_pair = build_client_pair(2_000, 4, None, &resolver).unwrap();
         let (_tx_ok, mut rx_ok) = watch::channel(ControlSignal::Run);
-        let code = execute_http_cycle(
+        let outcome = execute_http_cycle(
             &retry_pair,
             &gate,
             &mut rx_ok,
             0,
+            0,
             &format!("http://{addr}/"),
             Some("TestUA/1"),
+            2_000,
         )
         .await
         .unwrap();
-        assert_eq!(code, Some(200));
+        assert!(matches!(outcome, CycleOutcome::Completed(Some(200))));
         assert_eq!(attempts.load(Ordering::SeqCst), 3);
         srv.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_dns_bounds_pool_errors_and_streaming_body_error() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        // DNS cache >1024 eviction + >256 host_locks pruning
+        let resolver = Arc::new(CachedDnsResolver::new(Duration::from_secs(60)));
+        {
+            let mut locks = resolver.host_locks.lock().unwrap();
+            for i in 0..(MAX_DNS_CACHE_ENTRIES + 5) {
+                locks.insert(
+                    format!("h{i}.example"),
+                    Arc::new(tokio::sync::Mutex::new(())),
+                );
+            }
+        }
+        let _ = resolver.lock_for_host("fresh.example");
+        assert!(resolver.host_locks.lock().unwrap().len() <= 2);
+
+        {
+            let mut cache = resolver.cache.lock().unwrap();
+            for i in 0..MAX_DNS_CACHE_ENTRIES {
+                cache.insert(
+                    format!("c{i}.example"),
+                    (Instant::now(), vec!["127.0.0.1:0".parse().unwrap()]),
+                );
+            }
+        }
+        CachedDnsResolver::insert_bounded(
+            &resolver.cache,
+            "evict_trigger.example".to_string(),
+            Instant::now(),
+            vec!["127.0.0.1:0".parse().unwrap()],
+            Duration::from_secs(60),
+        );
+        CachedDnsResolver::insert_bounded(
+            &resolver.cache,
+            "prune_trigger.example".to_string(),
+            Instant::now(),
+            vec!["127.0.0.1:0".parse().unwrap()],
+            Duration::ZERO,
+        );
+        let _ = resolver
+            .resolve(Name::from_str("localhost").unwrap())
+            .await
+            .unwrap();
+        assert!(resolver.cache.lock().unwrap().len() <= MAX_DNS_CACHE_ENTRIES);
+
+        // HttpClientPool error branches
+        assert!(build_client_pair(1000, 1, Some("://not-a-proxy"), &resolver).is_err());
+        let empty_pool = HttpClientPool {
+            direct: None,
+            proxies: HashMap::new(),
+        };
+        assert!(empty_pool.pair_for(None).is_err());
+        assert!(empty_pool
+            .pair_for(Some("http://user:pass@127.0.0.1:8080"))
+            .is_err());
+
+        // ControlSignal::Run branch in check_control_signal
+        let workers = Arc::new(Mutex::new(Vec::<WorkerSnapshot>::new()));
+        let (_tx_run, mut rx_run) = watch::channel(ControlSignal::Run);
+        assert!(check_control_signal(&mut rx_run, &workers, 0).await);
+
+        // Truncated HTTP body triggers resp.chunk() error -> retries -> format_error_chain
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 512];
+            let _ = sock.read(&mut buf).await;
+            let _ = sock
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\nConnection: close\r\n\r\nhi",
+                )
+                .await;
+            drop(sock);
+        });
+        let pair = build_client_pair(2_000, 4, None, &resolver).unwrap();
+        let gate = Semaphore::new(4);
+        let (_tx_err, mut rx_err) = watch::channel(ControlSignal::Run);
+        let err = execute_http_cycle(
+            &pair,
+            &gate,
+            &mut rx_err,
+            0,
+            0,
+            &format!("http://{addr}/"),
+            None,
+            2_000,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("network error:"));
+        let _ = srv.await;
+    }
+
+    #[tokio::test]
+    async fn test_engine_edge_branches_for_100_percent_coverage() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let resolver = Arc::new(CachedDnsResolver::new(Duration::from_secs(60)));
+        let pair = build_client_pair(2_000, 4, None, &resolver).unwrap();
+
+        // 2. wait_or_stop receives ControlSignal::Run while sleeping
+        let (tx_r, mut rx_r) = watch::channel(ControlSignal::Pause);
+        let _tx_r_keep = tx_r.clone();
+        let sender = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            let _ = tx_r.send(ControlSignal::Run);
+        });
+        let single_worker = Arc::new(Mutex::new(vec![WorkerSnapshot {
+            worker_id: 0,
+            status: WorkerStatus::Running,
+            url: "https://example.com".to_string(),
+            cycle: 0,
+            target_iterations: 1,
+            last_status_code: None,
+            avg_latency_ms: 0.0,
+            errors: 0,
+            proxy_used: None,
+        }]));
+        assert!(wait_or_stop(&mut rx_r, 30, &single_worker, 0).await);
+
+        let (tx_ps, mut rx_ps) = watch::channel(ControlSignal::Run);
+        let tx_ps_c = tx_ps.clone();
+        let stopper = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            let _ = tx_ps_c.send(ControlSignal::Pause);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            let _ = tx_ps_c.send(ControlSignal::Stop);
+        });
+        assert!(!wait_or_stop(&mut rx_ps, 200, &single_worker, 0).await);
+        let _ = stopper.await;
+        sender.await.unwrap();
+
+        // 3. Closed semaphore returns Network error
+        let closed_gate = Semaphore::new(1);
+        closed_gate.close();
+        let (_tx_c, mut rx_c) = watch::channel(ControlSignal::Run);
+        let err_sem = execute_http_cycle(
+            &pair,
+            &closed_gate,
+            &mut rx_c,
+            0,
+            0,
+            "http://127.0.0.1:1",
+            None,
+            1_000,
+        )
+        .await
+        .unwrap_err();
+        assert!(err_sem.to_string().contains("semaphore closed"));
+
+        // 4. Non-retryable error (invalid URL scheme/builder error) hits immediate Err return
+        let open_gate = Semaphore::new(4);
+        let err_non_retry = execute_http_cycle(
+            &pair,
+            &open_gate,
+            &mut rx_c,
+            0,
+            0,
+            "not-a-valid-url",
+            None,
+            1_000,
+        )
+        .await
+        .unwrap_err();
+        assert!(err_non_retry.to_string().contains("network error:"));
+
+        // 5. Dropped watch sender during retry backoff returns CycleOutcome::Stopped
+        let (tx_drop, mut rx_drop) = watch::channel(ControlSignal::Run);
+        let dropper = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            drop(tx_drop);
+        });
+        let stopped_outcome = execute_http_cycle(
+            &pair,
+            &open_gate,
+            &mut rx_drop,
+            0,
+            0,
+            "http://127.0.0.1:1",
+            None,
+            2_000,
+        )
+        .await
+        .unwrap();
+        assert_eq!(stopped_outcome, CycleOutcome::Stopped);
+        dropper.await.unwrap();
+
+        // 6. Body > MAX_BODY_DRAIN_BYTES breaks cleanly out of streaming loop
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let big_srv = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 512];
+            let _ = sock.read(&mut buf).await;
+            let _ = sock
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 20000000\r\nConnection: close\r\n\r\n",
+                )
+                .await;
+            let chunk = vec![b'a'; 65536];
+            for _ in 0..260 {
+                let _ = sock.write_all(&chunk).await;
+            }
+        });
+        let big_res = execute_http_cycle(
+            &pair,
+            &open_gate,
+            &mut rx_c,
+            0,
+            0,
+            &format!("http://{addr}/"),
+            None,
+            5_000,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(big_res, CycleOutcome::Completed(Some(200))));
+        let _ = big_srv.await;
+    }
+
+    #[tokio::test]
+    async fn test_remaining_engine_branches_for_100_coverage() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        // 1. collect_non_empty_addrs empty error
+        assert!(collect_non_empty_addrs("empty.test", Vec::new()).is_err());
+
+        // 2. HttpClientPool::new with duplicate proxy URL
+        let dup_pool = HttpClientPool::new(
+            2_000,
+            4,
+            &[
+                "http://127.0.0.1:8080".to_string(),
+                "http://127.0.0.1:8080".to_string(),
+            ],
+        )
+        .unwrap();
+        assert!(dup_pool.pair_for(Some("http://127.0.0.1:8080")).is_ok());
+
+        // 3. is_running when handles are finished and workers_ref has Running vs Stopped
+        let eng = TabloomEngine::new(16);
+        let (tx, _rx) = watch::channel(ControlSignal::Run);
+        let finished_handle = tokio::spawn(async {});
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert!(finished_handle.is_finished());
+        let workers_ref = Arc::new(Mutex::new(vec![WorkerSnapshot {
+            worker_id: 0,
+            status: WorkerStatus::Running,
+            url: "http://example.com".to_string(),
+            cycle: 0,
+            target_iterations: 1,
+            last_status_code: None,
+            avg_latency_ms: 0.0,
+            errors: 0,
+            proxy_used: None,
+        }]));
+        *lock_unpoisoned(&eng.active_run) = Some(Arc::new(ActiveRun {
+            control_tx: tx,
+            handles: Mutex::new(vec![finished_handle]),
+            workers_ref: Arc::clone(&workers_ref),
+        }));
+        assert!(eng.is_running());
+        workers_ref.lock().unwrap()[0].status = WorkerStatus::Stopped;
+        assert!(!eng.is_running());
+        let _ = eng.stop().await;
+
+        // 3a. wait_for_completion on idle engine (covers None branch in unit binary)
+        TabloomEngine::new(8).wait_for_completion().await;
+
+        // 3b. wait_for_completion when active_run is cleared before handles finish
+        let eng2 = Arc::new(TabloomEngine::new(8));
+        let (tx2, _rx2) = watch::channel(ControlSignal::Run);
+        let h2 = tokio::spawn(async {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        });
+        *lock_unpoisoned(&eng2.active_run) = Some(Arc::new(ActiveRun {
+            control_tx: tx2,
+            handles: Mutex::new(vec![h2]),
+            workers_ref: Arc::new(Mutex::new(Vec::new())),
+        }));
+        let eng2_c = Arc::clone(&eng2);
+        let waiter = tokio::spawn(async move { eng2_c.wait_for_completion().await });
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        *lock_unpoisoned(&eng2.active_run) = None;
+        waiter.await.unwrap();
+
+        // 3c. wait_for_completion clearing active_run naturally + start() AlreadyRunning
+        let eng3 = TabloomEngine::new(8);
+        let (tx3, _rx3) = watch::channel(ControlSignal::Run);
+        let h3 = tokio::spawn(async {
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        });
+        *lock_unpoisoned(&eng3.active_run) = Some(Arc::new(ActiveRun {
+            control_tx: tx3,
+            handles: Mutex::new(vec![h3]),
+            workers_ref: Arc::new(Mutex::new(Vec::new())),
+        }));
+        let dup_prof = JobProfile {
+            urls: vec!["http://127.0.0.1:9/".to_string()],
+            ..Default::default()
+        };
+        assert!(eng3.start(dup_prof).is_err());
+        eng3.wait_for_completion().await;
+
+        // 4. run_worker_loop with empty HttpClientPool -> pair_for Err branch
+        let mut prof = JobProfile {
+            urls: vec!["http://127.0.0.1:9/".to_string()],
+            concurrency: 1,
+            iterations: 1,
+            ..Default::default()
+        };
+        prof.timing.interval_ms = 1;
+        let prof = Arc::new(prof);
+        let wref = Arc::new(Mutex::new(vec![WorkerSnapshot {
+            worker_id: 0,
+            status: WorkerStatus::Running,
+            url: "http://127.0.0.1:9/".to_string(),
+            cycle: 0,
+            target_iterations: 1,
+            last_status_code: None,
+            avg_latency_ms: 0.0,
+            errors: 0,
+            proxy_used: None,
+        }]));
+        let (_tx_w, rx_w) = watch::channel(ControlSignal::Run);
+        let gate_w = Arc::new(Semaphore::new(1));
+        run_worker_loop(
+            0,
+            prof,
+            Arc::clone(&wref),
+            LogBuffer::new(16),
+            None,
+            rx_w,
+            Arc::new(HttpClientPool::empty()),
+            gate_w,
+        )
+        .await;
+        assert_eq!(wref.lock().unwrap()[0].errors, 1);
+
+        // 5. execute_http_cycle receiving non-Stop (Pause) during retry backoff
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let (sock, _) = listener.accept().await.unwrap();
+            drop(sock);
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 512];
+            let _ = sock.read(&mut buf).await;
+            let _ = sock
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .await;
+        });
+        let ok_pool = HttpClientPool::new(2_000, 4, &[]).unwrap();
+        let gate = Semaphore::new(4);
+        let (tx_p, mut rx_p) = watch::channel(ControlSignal::Run);
+        let tx_p_clone = tx_p.clone();
+        let pause_task = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let _ = tx_p_clone.send(ControlSignal::Pause);
+        });
+        let res = execute_http_turbo_step(
+            &ok_pool,
+            None,
+            &gate,
+            &mut rx_p,
+            0,
+            0,
+            &format!("http://{addr}/"),
+            None,
+            2_000,
+        )
+        .await
+        .unwrap();
+        assert_eq!(res, CycleOutcome::Completed(Some(200)));
+        assert_ne!(res, CycleOutcome::Stopped);
+        assert!(format!("{res:?}").contains("200"));
+        assert!(format!("{:?}", CycleOutcome::Stopped).contains("Stopped"));
+        drop(tx_p);
+        let _ = pause_task.await;
+        let _ = srv.await;
     }
 }

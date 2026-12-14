@@ -1,8 +1,11 @@
 import { defineConfig } from "vitest/config";
 import { svelte } from "@sveltejs/vite-plugin-svelte";
 
-export default defineConfig({
+export default defineConfig(({ mode }) => ({
   plugins: [svelte()],
+  resolve: {
+    conditions: mode === "test" ? ["browser"] : [],
+  },
   clearScreen: false,
   server: {
     port: 1420,
@@ -25,4 +28,4 @@ export default defineConfig({
       },
     },
   },
-});
+}));

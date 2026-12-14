@@ -4,7 +4,7 @@
   import { createMockApi, createTauriApi, type TabloomApi } from "./lib/api";
   import { BLENDER_ICONS } from "./lib/icons";
   import { t } from "./lib/i18n";
-  import { applyTheme, STUDIO_THEMES } from "./lib/themes";
+  import { applyTheme, clampFontSize, STUDIO_THEMES } from "./lib/themes";
   import {
     createDefaultProfile,
     createDefaultSettings,
@@ -16,15 +16,22 @@
     type LogEntry,
     type LogLevel,
     type PlatformCapabilities,
+    type ProxyRotation,
     type SystemMetrics,
     type ThrottleDecision,
   } from "./lib/types";
 
   type NavTab = "deck" | "profiles" | "engine" | "telemetry" | "logs" | "settings" | "about";
+  type StatusBanner = { kind: "error" | "info"; text: string };
+
+  let { api: providedApi }: { api?: TabloomApi } = $props();
 
   const isTauriRuntime =
     typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
-  const api: TabloomApi = isTauriRuntime ? createTauriApi(invoke) : createMockApi();
+  const defaultApi: TabloomApi = isTauriRuntime ? createTauriApi(invoke) : createMockApi();
+  const api = $derived(providedApi ?? defaultApi);
+
+  const WORKERS_PER_PAGE = 100;
 
   let activeTab = $state<NavTab>("deck");
   let settings = $state<AppSettings>(createDefaultSettings());
@@ -52,50 +59,133 @@
   let logs = $state<LogEntry[]>([]);
   let logFilter = $state<LogLevel | "ALL">("ALL");
   let logSearch = $state("");
-  let statusBanner = $state<string | null>(null);
+  let statusBanner = $state<StatusBanner | null>(null);
   let importBuffer = $state("");
+  let exportedLogsPreview = $state("");
+  let workerPage = $state(0);
+
+  let urlsDraft = $state(createDefaultProfile().urls.join("\n"));
+  let proxiesDraft = $state("");
+  let syncedProfileId = $state("");
+
+  let disposed = false;
+  let pollSeq = 0;
 
   let dict = $derived(t(settings.language));
   let activeProfile = $derived(
     settings.profiles.find((p) => p.id === settings.active_profile_id) ??
       settings.profiles[0],
   );
-  let urlsText = $derived(activeProfile.urls.join("\n"));
-  let proxiesText = $derived(activeProfile.proxy_pool.proxies.join("\n"));
+  let totalWorkerPages = $derived(
+    Math.max(1, Math.ceil(snapshot.workers.length / WORKERS_PER_PAGE)),
+  );
+  let visibleWorkers = $derived(
+    snapshot.workers.slice(
+      workerPage * WORKERS_PER_PAGE,
+      (workerPage + 1) * WORKERS_PER_PAGE,
+    ),
+  );
+  let androidNeedsRemoteCdp = $derived(
+    Boolean(
+      platformCaps &&
+        !platformCaps.supports_local_cdp &&
+        activeProfile.engine_mode !== "http_turbo" &&
+        !activeProfile.cdp_endpoint?.trim(),
+    ),
+  );
 
   $effect(() => {
     applyTheme(settings.theme, settings.font_size);
+    if (typeof document !== "undefined") {
+      document.documentElement.lang = settings.language;
+    }
   });
 
+  $effect(() => {
+    if (activeProfile.id !== syncedProfileId) {
+      syncedProfileId = activeProfile.id;
+      urlsDraft = activeProfile.urls.join("\n");
+      proxiesDraft = activeProfile.proxy_pool.proxies.join("\n");
+    }
+  });
+
+  $effect(() => {
+    if (workerPage >= totalWorkerPages) {
+      workerPage = Math.max(0, totalWorkerPages - 1);
+    }
+  });
+
+  async function saveSettingsSafe() {
+    try {
+      await api.saveSettings(settings);
+    } catch (e) {
+      statusBanner = { kind: "error", text: String(e) };
+    }
+  }
+
   async function refreshState() {
-    snapshot = await api.getEngineSnapshot();
-    const [m, dec] = await api.getTelemetry(settings.guardrails);
-    metrics = m;
-    throttle = dec;
-    logs = await api.getLogs(
-      logFilter === "ALL" ? null : logFilter,
-      null,
-      logSearch.trim() || null,
-    );
+    const seq = ++pollSeq;
+    try {
+      const [nextSnap, [m, dec], nextLogs] = await Promise.all([
+        api.getEngineSnapshot(),
+        api.getTelemetry(settings.guardrails),
+        api.getLogs(
+          logFilter === "ALL" ? null : logFilter,
+          null,
+          logSearch.trim() || null,
+        ),
+      ]);
+      if (disposed || seq !== pollSeq) return;
+      snapshot = nextSnap;
+      metrics = m;
+      throttle = dec;
+      logs = nextLogs;
+    } catch (e) {
+      if (!disposed) {
+        statusBanner = { kind: "error", text: String(e) };
+      }
+    }
   }
 
   onMount(() => {
+    disposed = false;
+    let timer: ReturnType<typeof setInterval> | null = null;
+
     void (async () => {
-      platformCaps = await api.getPlatformCapabilities();
-      settings = await api.getSettings();
-      await refreshState();
+      try {
+        const [caps, loadedSettings] = await Promise.all([
+          api.getPlatformCapabilities(),
+          api.getSettings(),
+        ]);
+        if (disposed) return;
+        platformCaps = caps;
+        settings = loadedSettings;
+        await refreshState();
+      } catch (e) {
+        if (!disposed) {
+          statusBanner = { kind: "error", text: String(e) };
+        }
+      }
+      if (!disposed) {
+        timer = setInterval(() => {
+          void refreshState();
+        }, 900);
+      }
     })();
-    const timer = setInterval(() => {
-      void refreshState();
-    }, 900);
-    return () => clearInterval(timer);
+
+    return () => {
+      disposed = true;
+      if (timer !== null) {
+        clearInterval(timer);
+      }
+    };
   });
 
   function updateActiveProfile(mutator: (p: JobProfile) => void) {
     const idx = settings.profiles.findIndex((p) => p.id === activeProfile.id);
     if (idx >= 0) {
       mutator(settings.profiles[idx]);
-      void api.saveSettings(settings);
+      void saveSettingsSafe();
     }
   }
 
@@ -105,7 +195,7 @@
       await api.startJob(activeProfile);
       await refreshState();
     } catch (e) {
-      statusBanner = String(e);
+      statusBanner = { kind: "error", text: String(e) };
     }
   }
 
@@ -118,7 +208,7 @@
       }
       await refreshState();
     } catch (e) {
-      statusBanner = String(e);
+      statusBanner = { kind: "error", text: String(e) };
     }
   }
 
@@ -127,7 +217,7 @@
       await api.stopJob();
       await refreshState();
     } catch (e) {
-      statusBanner = String(e);
+      statusBanner = { kind: "error", text: String(e) };
     }
   }
 
@@ -136,20 +226,51 @@
     const p = createDefaultProfile(id, `Deck #${settings.profiles.length + 1}`);
     settings.profiles = [...settings.profiles, p];
     settings.active_profile_id = id;
-    void api.saveSettings(settings);
+    void saveSettingsSafe();
+  }
+
+  function deleteProfile(id: string) {
+    if (settings.profiles.length <= 1) return;
+    settings.profiles = settings.profiles.filter((p) => p.id !== id);
+    if (settings.active_profile_id === id) {
+      settings.active_profile_id = settings.profiles[0].id;
+    }
+    void saveSettingsSafe();
   }
 
   async function handleExportSettings() {
-    importBuffer = await api.exportSettingsJson();
-    statusBanner = "Exported JSON into buffer below.";
+    try {
+      importBuffer = await api.exportSettingsJson();
+      statusBanner = { kind: "info", text: "Exported JSON into buffer below." };
+    } catch (e) {
+      statusBanner = { kind: "error", text: String(e) };
+    }
   }
 
   async function handleImport(legacyV1: boolean) {
     try {
       settings = await api.importSettingsJson(importBuffer, legacyV1);
-      statusBanner = legacyV1 ? "Migrated legacy v1 settings!" : "Imported v2 settings!";
+      syncedProfileId = "";
+      statusBanner = {
+        kind: "info",
+        text: legacyV1 ? "Migrated legacy v1 settings!" : "Imported v2 settings!",
+      };
     } catch (e) {
-      statusBanner = `Import failed: ${String(e)}`;
+      statusBanner = { kind: "error", text: `Import failed: ${String(e)}` };
+    }
+  }
+
+  async function handleExportLogs() {
+    try {
+      exportedLogsPreview = await api.exportLogsText();
+      statusBanner = {
+        kind: "info",
+        text: exportedLogsPreview
+          ? "Logs exported below."
+          : "No log entries to export.",
+      };
+    } catch (e) {
+      statusBanner = { kind: "error", text: String(e) };
     }
   }
 
@@ -181,10 +302,11 @@
     </div>
 
     <nav class="nav-list" aria-label="Studio navigation">
-      {#each navItems as item}
+      {#each navItems as item (item.id)}
         <button
           class="nav-btn"
           class:active={activeTab === item.id}
+          aria-current={activeTab === item.id ? "page" : undefined}
           onclick={() => (activeTab = item.id)}
         >
           <img src={BLENDER_ICONS[item.icon]} alt="" />
@@ -196,8 +318,14 @@
 
   <main class="studio-main">
     {#if statusBanner}
-      <div class="cel-panel" style="border-color: var(--danger); padding: 10px 14px;">
-        <strong>STATUS:</strong> {statusBanner}
+      <div
+        class="cel-panel status-banner"
+        class:error={statusBanner.kind === "error"}
+        role={statusBanner.kind === "error" ? "alert" : "status"}
+        aria-live="polite"
+      >
+        <div><strong>{statusBanner.kind === "error" ? "ERROR:" : "STATUS:"}</strong> {statusBanner.text}</div>
+        <button class="chip" onclick={() => (statusBanner = null)}>{dict.dismiss}</button>
       </div>
     {/if}
 
@@ -248,13 +376,13 @@
           id="urls-input"
           class="cel-textarea"
           rows="3"
-          value={urlsText}
-          oninput={(e) => {
-            const lines = (e.currentTarget as HTMLTextAreaElement).value
+          bind:value={urlsDraft}
+          oninput={() => {
+            const lines = urlsDraft
               .split("\n")
               .map((s) => s.trim())
               .filter(Boolean);
-            updateActiveProfile((p) => (p.urls = lines.length ? lines : ["https://example.com"]));
+            updateActiveProfile((p) => { p.urls = lines.length ? lines : ["https://example.com"]; });
           }}
         ></textarea>
 
@@ -270,15 +398,15 @@
               value={activeProfile.concurrency}
               oninput={(e) =>
                 updateActiveProfile(
-                  (p) => (p.concurrency = Math.max(1, Number((e.currentTarget as HTMLInputElement).value) || 1)),
+                  (p) => { p.concurrency = Math.min(10000, Math.max(1, Number((e.currentTarget as HTMLInputElement).value) || 1)); },
                 )}
             />
             <div class="preset-row">
-              {#each [10, 50, 100, 250, 500] as preset}
+              {#each [10, 50, 100, 250, 500] as preset (preset)}
                 <button
                   class="chip"
                   class:active={activeProfile.concurrency === preset}
-                  onclick={() => updateActiveProfile((p) => (p.concurrency = preset))}
+                  onclick={() => updateActiveProfile((p) => { p.concurrency = preset; })}
                 >
                   {preset}x
                 </button>
@@ -296,7 +424,7 @@
               value={activeProfile.iterations}
               oninput={(e) =>
                 updateActiveProfile(
-                  (p) => (p.iterations = Math.max(0, Number((e.currentTarget as HTMLInputElement).value) || 0)),
+                  (p) => { p.iterations = Math.max(0, Number((e.currentTarget as HTMLInputElement).value) || 0); },
                 )}
             />
           </div>
@@ -308,10 +436,11 @@
               class="cel-input"
               type="number"
               min="0"
+              max="300000"
               value={activeProfile.timing.interval_ms}
               oninput={(e) =>
                 updateActiveProfile(
-                  (p) => (p.timing.interval_ms = Math.max(0, Number((e.currentTarget as HTMLInputElement).value) || 0)),
+                  (p) => { p.timing.interval_ms = Math.min(300000, Math.max(0, Number((e.currentTarget as HTMLInputElement).value) || 0)); },
                 )}
             />
           </div>
@@ -323,10 +452,11 @@
               class="cel-input"
               type="number"
               min="0"
+              max="300000"
               value={activeProfile.timing.jitter_ms}
               oninput={(e) =>
                 updateActiveProfile(
-                  (p) => (p.timing.jitter_ms = Math.max(0, Number((e.currentTarget as HTMLInputElement).value) || 0)),
+                  (p) => { p.timing.jitter_ms = Math.min(300000, Math.max(0, Number((e.currentTarget as HTMLInputElement).value) || 0)); },
                 )}
             />
           </div>
@@ -339,9 +469,20 @@
             <img src={BLENDER_ICONS.turbo} alt="" />
             <span>{dict.workerMatrix} ({snapshot.workers.length})</span>
           </div>
+          {#if totalWorkerPages > 1}
+            <div style="display:flex; gap:6px; align-items:center;">
+              <button class="chip" disabled={workerPage === 0} onclick={() => (workerPage = Math.max(0, workerPage - 1))}>
+                {dict.prevPage}
+              </button>
+              <span style="font-size:0.85em; font-weight:700;">{dict.pageLabel} {workerPage + 1}/{totalWorkerPages}</span>
+              <button class="chip" disabled={workerPage + 1 >= totalWorkerPages} onclick={() => (workerPage = Math.min(totalWorkerPages - 1, workerPage + 1))}>
+                {dict.nextPage}
+              </button>
+            </div>
+          {/if}
         </div>
         <div class="worker-matrix">
-          {#each snapshot.workers as w}
+          {#each visibleWorkers as w (w.worker_id)}
             <div class="worker-cell">
               <div><span class={`led ${w.status}`}></span>W{w.worker_id}</div>
               <div>C:{w.cycle} • {w.last_status_code ?? "--"}</div>
@@ -359,16 +500,37 @@
             <img src={BLENDER_ICONS.profiles} alt="" />
             <span>{dict.navProfiles}</span>
           </div>
-          <button class="cel-btn accent" onclick={addProfile}>+ New Profile</button>
+          <div style="display:flex; gap:8px; flex-wrap:wrap;">
+            <button class="cel-btn accent" onclick={addProfile}>{dict.newProfile}</button>
+            <button
+              class="cel-btn danger"
+              disabled={settings.profiles.length <= 1}
+              onclick={() => deleteProfile(activeProfile.id)}
+            >
+              {dict.deleteProfile}
+            </button>
+          </div>
+        </div>
+        <div style="margin-bottom: 12px;">
+          <label class="field-label" for="profile-name-in">{dict.profileName}</label>
+          <input
+            id="profile-name-in"
+            class="cel-input"
+            value={activeProfile.name}
+            oninput={(e) => {
+              const nextName = (e.currentTarget as HTMLInputElement).value;
+              updateActiveProfile((p) => { p.name = nextName || "Untitled Deck"; });
+            }}
+          />
         </div>
         <div class="theme-grid">
-          {#each settings.profiles as prof}
+          {#each settings.profiles as prof (prof.id)}
             <button
               class="theme-card"
               class:active={prof.id === settings.active_profile_id}
               onclick={() => {
                 settings.active_profile_id = prof.id;
-                void api.saveSettings(settings);
+                void saveSettingsSafe();
               }}
             >
               <div>{prof.name}</div>
@@ -390,11 +552,11 @@
           </div>
         </div>
         <div class="theme-grid">
-          {#each engineModes as m}
+          {#each engineModes as m (m.id)}
             <button
               class="theme-card"
               class:active={activeProfile.engine_mode === m.id}
-              onclick={() => updateActiveProfile((p) => (p.engine_mode = m.id))}
+              onclick={() => updateActiveProfile((p) => { p.engine_mode = m.id; })}
             >
               <img src={BLENDER_ICONS[m.icon]} alt="" style="width:36px; height:36px;" />
               <span>{m.label()}</span>
@@ -402,8 +564,12 @@
           {/each}
         </div>
 
+        {#if androidNeedsRemoteCdp}
+          <p style="margin: 10px 0 0; color: var(--warn); font-weight: 700;">{dict.androidCdpNotice}</p>
+        {/if}
+
         <div style="margin-top: 14px;">
-          <label class="field-label" for="cdp-ep">CDP WebSocket Endpoint (Local or Remote Android Bridge)</label>
+          <label class="field-label" for="cdp-ep">{dict.cdpEndpointLabel}</label>
           <input
             id="cdp-ep"
             class="cel-input"
@@ -411,7 +577,7 @@
             value={activeProfile.cdp_endpoint ?? ""}
             oninput={(e) => {
               const v = (e.currentTarget as HTMLInputElement).value.trim();
-              updateActiveProfile((p) => (p.cdp_endpoint = v || null));
+              updateActiveProfile((p) => { p.cdp_endpoint = v || null; });
             }}
           />
         </div>
@@ -425,24 +591,41 @@
           </div>
         </div>
         <div class="check-grid" style="margin-bottom: 12px;">
-          <label class="check-item"><input type="checkbox" bind:checked={activeProfile.resource_block.block_images} /> Block Images</label>
-          <label class="check-item"><input type="checkbox" bind:checked={activeProfile.resource_block.block_media} /> Block Media</label>
-          <label class="check-item"><input type="checkbox" bind:checked={activeProfile.resource_block.block_fonts} /> Block Fonts</label>
-          <label class="check-item"><input type="checkbox" bind:checked={activeProfile.resource_block.block_stylesheets} /> Block CSS</label>
-          <label class="check-item"><input type="checkbox" bind:checked={activeProfile.resource_block.block_trackers} /> Block Trackers</label>
-          <label class="check-item"><input type="checkbox" bind:checked={activeProfile.proxy_pool.enabled} /> Enable Proxy Pool</label>
+          <label class="check-item"><input type="checkbox" bind:checked={activeProfile.resource_block.block_images} onchange={() => void saveSettingsSafe()} /> Block Images</label>
+          <label class="check-item"><input type="checkbox" bind:checked={activeProfile.resource_block.block_media} onchange={() => void saveSettingsSafe()} /> Block Media</label>
+          <label class="check-item"><input type="checkbox" bind:checked={activeProfile.resource_block.block_fonts} onchange={() => void saveSettingsSafe()} /> Block Fonts</label>
+          <label class="check-item"><input type="checkbox" bind:checked={activeProfile.resource_block.block_stylesheets} onchange={() => void saveSettingsSafe()} /> Block CSS</label>
+          <label class="check-item"><input type="checkbox" bind:checked={activeProfile.resource_block.block_trackers} onchange={() => void saveSettingsSafe()} /> Block Trackers</label>
+          <label class="check-item"><input type="checkbox" bind:checked={activeProfile.proxy_pool.enabled} onchange={() => void saveSettingsSafe()} /> Enable Proxy Pool</label>
+        </div>
+        <div style="margin-bottom: 10px;">
+          <label class="field-label" for="proxy-rot-sel">{dict.proxyRotationLabel}</label>
+          <select
+            id="proxy-rot-sel"
+            class="cel-select"
+            value={activeProfile.proxy_pool.rotation}
+            onchange={(e) => {
+              const rot = (e.currentTarget as HTMLSelectElement).value as ProxyRotation;
+              updateActiveProfile((p) => { p.proxy_pool.rotation = rot; });
+            }}
+          >
+            <option value="round_robin">Round Robin</option>
+            <option value="sticky_per_worker">Sticky Per Worker</option>
+            <option value="random">Random</option>
+          </select>
         </div>
         <textarea
+          id="proxies-input"
           class="cel-textarea"
           rows="3"
           placeholder="http://user:pass@host:8080 or socks5://127.0.0.1:1080"
-          value={proxiesText}
-          oninput={(e) => {
-            const list = (e.currentTarget as HTMLTextAreaElement).value
+          bind:value={proxiesDraft}
+          oninput={() => {
+            const list = proxiesDraft
               .split("\n")
               .map((s) => s.trim())
               .filter(Boolean);
-            updateActiveProfile((p) => (p.proxy_pool.proxies = list));
+            updateActiveProfile((p) => { p.proxy_pool.proxies = list; });
           }}
         ></textarea>
       </section>
@@ -455,14 +638,14 @@
           </div>
         </div>
         <div class="check-grid">
-          <label class="check-item"><input type="checkbox" bind:checked={activeProfile.browser_flags.headless} /> Headless</label>
-          <label class="check-item"><input type="checkbox" bind:checked={activeProfile.browser_flags.incognito} /> Incognito</label>
-          <label class="check-item"><input type="checkbox" bind:checked={activeProfile.browser_flags.disable_gpu} /> Disable GPU</label>
-          <label class="check-item"><input type="checkbox" bind:checked={activeProfile.browser_flags.disable_extensions} /> Disable Extensions</label>
-          <label class="check-item"><input type="checkbox" bind:checked={activeProfile.browser_flags.disable_notifications} /> Disable Notifications</label>
-          <label class="check-item"><input type="checkbox" bind:checked={activeProfile.browser_flags.disable_dev_shm} /> Disable /dev/shm</label>
-          <label class="check-item"><input type="checkbox" bind:checked={activeProfile.browser_flags.no_sandbox} /> No Sandbox</label>
-          <label class="check-item"><input type="checkbox" bind:checked={activeProfile.browser_flags.start_maximized} /> Start Maximized</label>
+          <label class="check-item"><input type="checkbox" bind:checked={activeProfile.browser_flags.headless} onchange={() => void saveSettingsSafe()} /> Headless</label>
+          <label class="check-item"><input type="checkbox" bind:checked={activeProfile.browser_flags.incognito} onchange={() => void saveSettingsSafe()} /> Incognito</label>
+          <label class="check-item"><input type="checkbox" bind:checked={activeProfile.browser_flags.disable_gpu} onchange={() => void saveSettingsSafe()} /> Disable GPU</label>
+          <label class="check-item"><input type="checkbox" bind:checked={activeProfile.browser_flags.disable_extensions} onchange={() => void saveSettingsSafe()} /> Disable Extensions</label>
+          <label class="check-item"><input type="checkbox" bind:checked={activeProfile.browser_flags.disable_notifications} onchange={() => void saveSettingsSafe()} /> Disable Notifications</label>
+          <label class="check-item"><input type="checkbox" bind:checked={activeProfile.browser_flags.disable_dev_shm} onchange={() => void saveSettingsSafe()} /> Disable /dev/shm</label>
+          <label class="check-item"><input type="checkbox" bind:checked={activeProfile.browser_flags.no_sandbox} onchange={() => void saveSettingsSafe()} /> No Sandbox</label>
+          <label class="check-item"><input type="checkbox" bind:checked={activeProfile.browser_flags.start_maximized} onchange={() => void saveSettingsSafe()} /> Start Maximized</label>
         </div>
       </section>
     {/if}
@@ -489,6 +672,45 @@
             <div class="meter-track"><div class="meter-fill" style={`width:${Math.min(100, metrics.disk_percent)}%`}></div></div>
           </div>
         </div>
+
+        <div class="field-grid" style="margin-top: 14px;">
+          <label class="check-item">
+            <input type="checkbox" bind:checked={settings.guardrails.auto_throttle} onchange={() => void saveSettingsSafe()} />
+            {dict.autoThrottleLabel}
+          </label>
+          <div>
+            <label class="field-label" for="max-ram-in">{dict.maxRamLabel}</label>
+            <input
+              id="max-ram-in"
+              class="cel-input"
+              type="number"
+              min="1"
+              max="100"
+              value={settings.guardrails.max_ram_percent}
+              oninput={(e) => {
+                const v = Math.min(100, Math.max(1, Number((e.currentTarget as HTMLInputElement).value) || 85));
+                settings.guardrails.max_ram_percent = v;
+                void saveSettingsSafe();
+              }}
+            />
+          </div>
+          <div>
+            <label class="field-label" for="max-cpu-in">{dict.maxCpuLabel}</label>
+            <input
+              id="max-cpu-in"
+              class="cel-input"
+              type="number"
+              min="1"
+              max="100"
+              value={settings.guardrails.max_cpu_percent}
+              oninput={(e) => {
+                const v = Math.min(100, Math.max(1, Number((e.currentTarget as HTMLInputElement).value) || 90));
+                settings.guardrails.max_cpu_percent = v;
+                void saveSettingsSafe();
+              }}
+            />
+          </div>
+        </div>
       </section>
 
       {#if platformCaps}
@@ -500,7 +722,7 @@
             </div>
           </div>
           <ul>
-            {#each platformCaps.platform_highlights as hl}
+            {#each platformCaps.platform_highlights as hl (hl)}
               <li>{hl}</li>
             {/each}
           </ul>
@@ -516,7 +738,7 @@
             <span>{dict.navLogs}</span>
           </div>
           <div style="display:flex; gap:8px; flex-wrap:wrap;">
-            {#each ["ALL", "INFO", "WARN", "ERROR"] as lvl}
+            {#each ["ALL", "DEBUG", "INFO", "WARN", "ERROR"] as lvl (lvl)}
               <button
                 class="chip"
                 class:active={logFilter === lvl}
@@ -528,6 +750,9 @@
                 {lvl}
               </button>
             {/each}
+            <button class="cel-btn accent" onclick={handleExportLogs}>
+              {dict.exportLogs}
+            </button>
             <button class="cel-btn" onclick={() => void api.clearLogs().then(refreshState)}>
               {dict.clearLogs}
             </button>
@@ -536,17 +761,26 @@
         <input
           class="cel-input"
           style="margin-bottom:10px;"
-          placeholder="Filter logs..."
+          placeholder={dict.filterLogsPlaceholder}
           bind:value={logSearch}
           oninput={() => void refreshState()}
         />
         <div class="log-console">
-          {#each logs as entry}
+          {#each logs as entry (entry.id)}
             <div class={`log-${entry.level}`}>
               [{entry.level}]{entry.worker_id !== null ? `[W${entry.worker_id}]` : "[SYS]"} {entry.message}
             </div>
           {/each}
         </div>
+        {#if exportedLogsPreview}
+          <textarea
+            class="cel-textarea"
+            style="margin-top: 10px;"
+            rows="4"
+            readonly
+            value={exportedLogsPreview}
+          ></textarea>
+        {/if}
       </section>
     {/if}
 
@@ -559,13 +793,13 @@
           </div>
         </div>
         <div class="theme-grid">
-          {#each STUDIO_THEMES as th}
+          {#each STUDIO_THEMES as th (th.id)}
             <button
               class="theme-card"
               class:active={settings.theme === th.id}
               onclick={() => {
                 settings.theme = th.id;
-                void api.saveSettings(settings);
+                void saveSettingsSafe();
               }}
             >
               <span>{th.label}</span>
@@ -587,7 +821,7 @@
               value={settings.language}
               onchange={(e) => {
                 settings.language = (e.currentTarget as HTMLSelectElement).value as Language;
-                void api.saveSettings(settings);
+                void saveSettingsSafe();
               }}
             >
               <option value="en">English</option>
@@ -605,10 +839,18 @@
               type="number"
               min="10"
               max="20"
-              bind:value={settings.font_size}
-              onchange={() => void api.saveSettings(settings)}
+              value={settings.font_size}
+              onchange={(e) => {
+                settings.font_size = clampFontSize(Number((e.currentTarget as HTMLInputElement).value));
+                void saveSettingsSafe();
+              }}
             />
           </div>
+        </div>
+
+        <div class="check-grid" style="margin-top: 12px;">
+          <label class="check-item"><input type="checkbox" bind:checked={settings.autostart} onchange={() => void saveSettingsSafe()} /> {dict.autostartLabel}</label>
+          <label class="check-item"><input type="checkbox" bind:checked={settings.lock_window_size} onchange={() => void saveSettingsSafe()} /> {dict.lockWindowLabel}</label>
         </div>
 
         <div style="margin-top: 14px; display:flex; gap:8px; flex-wrap:wrap;">
@@ -620,7 +862,7 @@
           class="cel-textarea"
           style="margin-top: 10px;"
           rows="4"
-          placeholder="Paste Tabloom v2 JSON or legacy Advanced Tab Manager v1 JSON here..."
+          placeholder={dict.importPlaceholder}
           bind:value={importBuffer}
         ></textarea>
       </section>
@@ -632,10 +874,7 @@
         <div>
           <h2 style="margin:0 0 6px;">{dict.appTitle} v2.0.0</h2>
           <p style="margin:0 0 8px; color:var(--text-muted);">{dict.subtitle}</p>
-          <p style="margin:0;">
-            Built with <strong>Tauri v2 + Svelte 5 + Rust</strong> and custom <strong>headless Blender</strong> cel-shaded studio icons.
-            Supports Windows, macOS, Linux, and Android with 100x+ concurrency.
-          </p>
+          <p style="margin:0;">{dict.aboutSummary}</p>
         </div>
       </section>
     {/if}

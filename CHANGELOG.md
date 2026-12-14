@@ -2,6 +2,21 @@
 
 All notable changes to **Tabloom** (formerly *Advanced Tab Manager*) are documented in this file.
 
+## Unreleased
+
+### Security & Hardening
+- **Content Security Policy**: Configured strict CSP in `src-tauri/tauri.conf.json` (`default-src 'self'`, no unsafe script execution).
+- **Credential Redaction**: Redacted embedded userinfo credentials in proxy and target URLs before logging or exposing worker snapshots.
+- **Bounded HTTP & CDP Safety**: Added per-cycle deadline enforcement, `16 MiB` bounded response body draining, singleflight TTL DNS caching, and CDP handshake/response timeouts.
+- **Android Network & Page-Size Compliance**: Upgraded release builds to Android API 35 (`build-tools;35.0.0`, NDK 27), enabled 16 KB ELF page-size alignment (`zipalign -P 16`), replaced global `usesCleartextTraffic` with a scoped `network_security_config.xml` (`localhost`, `127.0.0.1`, `10.0.2.2`), and enforced fail-fast signing secret checks on tagged releases.
+
+### Changed & Fixed
+- **CLI Graceful Shutdown**: Replaced `tokio::select!` with an `AtomicBool` + `ctrl_c` handler in `tabloom-cli`, ensuring clean engine shutdown and exit code `130` on `SIGINT`.
+- **Frontend & Accessibility**: Hardened Svelte 5 state handling, i18n coverage, and ARIA accessibility attributes with component tests (`src/App.test.ts`) at 100% Vitest coverage.
+- **CI/CD & Release Pipeline**: Added least-privilege workflow permissions, `Swatinem/rust-cache@v2`, `aarch64-linux-android` compilation check, `src-tauri` Clippy + unit tests, universal macOS bundles, and automated GitHub Release attachment for the Android APK, CLI binaries, and `SHA256SUMS.txt`.
+
+---
+
 ## v2.0.0-beta.1 (2026-12-12) — Latest
 
 Complete ground-up architectural revamp from Python/PyQt6/Selenium to **Rust + Tauri v2 + Svelte 5**, engineered for 100x+ concurrency, small memory footprint, and cross-platform reach.
@@ -11,7 +26,7 @@ Complete ground-up architectural revamp from Python/PyQt6/Selenium to **Rust + T
   - `http_turbo` (`reqwest` + `tokio`) pure async worker pool capable of 1,000+ concurrent cycles.
   - `pooled_cdp` (`tokio-tungstenite`) direct WebSocket Chrome DevTools Protocol multiplexer with isolated `BrowserContext`s, resource blocking (`Network.setBlockedURLs`), custom User-Agent overrides, proxy pool rotation (`round_robin`, `random`, `per_worker`), and no-code action recipes (`navigate`, `wait`, `click`, `scroll`, `eval_js`).
   - `dedicated_window` mode and Android **Remote CDP Bridge** (`ws://` / `wss://`).
-- **Live Telemetry & Auto-Throttle Guardrails**: Real-time CPU/RAM monitoring via `sysinfo` with automatic worker throttling.
+- **Live Telemetry & Guardrails**: Real-time CPU/RAM monitoring via `sysinfo` with safe concurrency recommendations.
 - **Headless VPS CLI (`crates/tabloom-cli`)**: Standalone `tabloom-cli` (`info`, `run`, `run-profile`) for 24/7 server execution.
 - **Cross-Platform UI (`src/App.svelte`)**: Svelte 5 interface with 7 workspaces (`Deck`, `Profiles`, `Engine`, `Telemetry`, `Logs`, `Settings`, `About`) and custom headless Blender-generated icons (`scripts/blender/render_icons.py`).
 - **Full v1 Feature Parity & Migration**: All 6 themes (`dark_navy`, `light_blue`, `dark_green`, `light_green`, `soft_pink`, `soft_lavender`), all 5 languages (`en`, `ja`, `ko`, `zh`, `fil`), all 9 Chromium flags, and automatic v1 JSON settings import.

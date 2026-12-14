@@ -22,7 +22,8 @@ Link any related issue (e.g., `Fixes #123`).
 ## Verification & Testing
 
 - **Platforms tested**: (e.g., Windows, macOS, Linux, Android, Headless VPS CLI)
-- **Rust checks**: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo llvm-cov --workspace --summary-only --fail-under-lines 100`
+- **Rust core & CLI checks**: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo llvm-cov --workspace --summary-only --fail-under-lines 100`
+- **Tauri backend checks**: `cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings`, `cargo test --manifest-path src-tauri/Cargo.toml`
 - **Frontend checks**: `npm run check`, `npm run test:coverage`, `npm run build`
 - **Additional scenarios tested**:
 
@@ -30,7 +31,7 @@ Link any related issue (e.g., `Fixes #123`).
 
 - [ ] My code follows [CONTRIBUTING.md](CONTRIBUTING.md) and [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md).
 - [ ] Rust and Svelte 5 test coverage remains at **100%**.
-- [ ] Documentation (`README.md`, `CHANGELOG.md`, `SUPPORT.md`) is updated where applicable.
+- [ ] Documentation (`README.md`, `CHANGELOG.md`, `SECURITY.md`, `SUPPORT.md`) is updated where applicable.
 - [ ] No unintended build artifacts or secrets are committed.
 - [ ] For security-related changes, I followed [SECURITY.md](SECURITY.md).
 

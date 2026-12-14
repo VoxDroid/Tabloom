@@ -8,6 +8,7 @@ use crate::error::{Result, TabloomError};
 #[serde(rename_all = "snake_case")]
 pub enum TargetPlatform {
     Windows,
+    #[serde(rename = "macos")]
     MacOs,
     Linux,
     Android,
@@ -139,18 +140,17 @@ pub fn capabilities_for(platform: TargetPlatform) -> PlatformCapabilities {
             supports_system_tray: false,
             supports_global_shortcuts: false,
             supports_autostart: false,
-            supports_wake_lock: true,
-            supports_foreground_service: true,
+            supports_wake_lock: false,
+            supports_foreground_service: false,
             max_recommended_http_workers: 500,
             max_recommended_cdp_workers: 100,
             default_engine: EngineMode::HttpTurbo,
             platform_highlights: vec![
                 "Native Rust Tokio HTTP Turbo engine (500+ concurrent workers on mobile)"
                     .to_string(),
-                "Remote CDP Bridge: control desktop/VPS Chromium pools over LAN/Tailscale"
+                "Remote CDP Bridge: control desktop/VPS Chromium pools over ws:// or wss://"
                     .to_string(),
-                "Android Foreground Service notification & WakeLock for background runs"
-                    .to_string(),
+                "Android-tuned socket & DNS pooling (48 in-flight / 16 idle per host)".to_string(),
             ],
         },
     }

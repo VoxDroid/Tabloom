@@ -1,56 +1,163 @@
 use std::env;
 use std::fs;
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
+use tabloom_core::config::MAX_SETTINGS_JSON_BYTES;
 use tabloom_core::{
-    capabilities_for, detect_platform, AppSettings, EngineMode, JobProfile, TabloomEngine,
-    TimingConfig,
+    capabilities_for, detect_platform, validate_engine_for_platform, AppSettings, EngineMode,
+    JobProfile, TabloomEngine, TargetPlatform, TimingConfig,
 };
 
-pub async fn run_cli(args: &[String]) -> Result<String, String> {
+const CLI_HELP: &str = "Tabloom v2 CLI — Headless 100x Async Runner\n\
+Usage:\n\
+  tabloom-cli info\n\
+  tabloom-cli run --url <URL> [--concurrency N] [--iterations N] [--interval-ms N] [--timeout-ms N]\n\
+  tabloom-cli run-profile <profile.json>\n\
+  tabloom-cli --version";
+
+pub enum CliOutcome {
+    Ok(String),
+    Interrupted(String),
+}
+
+fn tabloom_err(err: tabloom_core::TabloomError) -> String {
+    err.to_string()
+}
+
+fn io_err(err: std::io::Error) -> String {
+    err.to_string()
+}
+
+fn validate_profile_for_platform(
+    platform: TargetPlatform,
+    profile: &JobProfile,
+) -> Result<(), String> {
+    validate_engine_for_platform(
+        platform,
+        profile.engine_mode,
+        profile.cdp_endpoint.is_some(),
+    )
+    .map_err(tabloom_err)
+}
+
+fn extract_active_profile(settings: AppSettings) -> Result<JobProfile, String> {
+    let active_id = settings.active_profile_id;
+    settings
+        .profiles
+        .into_iter()
+        .find(|p| p.id == active_id)
+        .ok_or_else(|| "active profile not found".to_string())
+}
+
+async fn execute_profile(profile: JobProfile) -> Result<CliOutcome, String> {
+    validate_profile_for_platform(detect_platform(), &profile)?;
+
+    let engine = Arc::new(TabloomEngine::new(1000));
+    engine.start(profile).map_err(tabloom_err)?;
+
+    let interrupted = Arc::new(AtomicBool::new(false));
+    let sig_engine = Arc::clone(&engine);
+    let sig_flag = Arc::clone(&interrupted);
+    let sig_task = tokio::spawn(async move {
+        let _ = tokio::signal::ctrl_c().await;
+        sig_flag.store(true, Ordering::SeqCst);
+        let _ = sig_engine.stop().await;
+    });
+
+    engine.wait_for_completion().await;
+    let was_interrupted = interrupted.load(Ordering::SeqCst);
+    if was_interrupted {
+        let _ = sig_task.await;
+    } else {
+        sig_task.abort();
+    }
+
+    let snap = engine.snapshot();
+    let json = serde_json::to_string_pretty(&snap).unwrap_or_default();
+    if was_interrupted {
+        Ok(CliOutcome::Interrupted(json))
+    } else {
+        Ok(CliOutcome::Ok(json))
+    }
+}
+
+pub async fn run_cli_with_outcome(args: &[String]) -> Result<CliOutcome, String> {
     if args.len() < 2 || args[1] == "--help" || args[1] == "-h" {
-        return Ok("Tabloom v2 CLI — Headless 100x Async Runner\n\
-             Usage:\n\
-               tabloom-cli info\n\
-               tabloom-cli run --url <URL> [--concurrency N] [--iterations N] [--interval-ms N]\n\
-               tabloom-cli run-profile <profile.json>"
-            .to_string());
+        return Ok(CliOutcome::Ok(CLI_HELP.to_string()));
+    }
+    if args[1] == "--version" || args[1] == "-V" {
+        return Ok(CliOutcome::Ok(format!(
+            "tabloom-cli {}",
+            env!("CARGO_PKG_VERSION")
+        )));
     }
 
     match args[1].as_str() {
         "info" => {
+            if args.len() > 2 {
+                if args[2] == "--help" || args[2] == "-h" {
+                    return Ok(CliOutcome::Ok(CLI_HELP.to_string()));
+                }
+                return Err(format!("unexpected argument: {}", args[2]));
+            }
             let caps = capabilities_for(detect_platform());
-            Ok(serde_json::to_string_pretty(&caps).expect("PlatformCapabilities is serializable"))
+            let json = serde_json::to_string_pretty(&caps).unwrap_or_default();
+            Ok(CliOutcome::Ok(json))
         }
         "run" => {
             let mut url = String::new();
             let mut concurrency: usize = 10;
             let mut iterations: u64 = 1;
             let mut interval_ms: u64 = 0;
+            let mut timeout_ms: u64 = 5_000;
 
             let mut i = 2;
             while i < args.len() {
                 match args[i].as_str() {
-                    "--url" if i + 1 < args.len() => {
-                        url = args[i + 1].clone();
+                    "--help" | "-h" => return Ok(CliOutcome::Ok(CLI_HELP.to_string())),
+                    "--url" => {
+                        let val = args
+                            .get(i + 1)
+                            .ok_or_else(|| "missing value for --url".to_string())?;
+                        url = val.clone();
                         i += 2;
                     }
-                    "--concurrency" if i + 1 < args.len() => {
-                        concurrency = args[i + 1]
+                    "--concurrency" => {
+                        let val = args
+                            .get(i + 1)
+                            .ok_or_else(|| "missing value for --concurrency".to_string())?;
+                        concurrency = val
                             .parse()
                             .map_err(|_| "invalid --concurrency".to_string())?;
                         i += 2;
                     }
-                    "--iterations" if i + 1 < args.len() => {
-                        iterations = args[i + 1]
+                    "--iterations" => {
+                        let val = args
+                            .get(i + 1)
+                            .ok_or_else(|| "missing value for --iterations".to_string())?;
+                        iterations = val
                             .parse()
                             .map_err(|_| "invalid --iterations".to_string())?;
                         i += 2;
                     }
-                    "--interval-ms" if i + 1 < args.len() => {
-                        interval_ms = args[i + 1]
+                    "--interval-ms" => {
+                        let val = args
+                            .get(i + 1)
+                            .ok_or_else(|| "missing value for --interval-ms".to_string())?;
+                        interval_ms = val
                             .parse()
                             .map_err(|_| "invalid --interval-ms".to_string())?;
+                        i += 2;
+                    }
+                    "--timeout-ms" => {
+                        let val = args
+                            .get(i + 1)
+                            .ok_or_else(|| "missing value for --timeout-ms".to_string())?;
+                        timeout_ms = val
+                            .parse()
+                            .map_err(|_| "invalid --timeout-ms".to_string())?;
                         i += 2;
                     }
                     other => return Err(format!("unknown argument: {other}")),
@@ -65,44 +172,52 @@ pub async fn run_cli(args: &[String]) -> Result<String, String> {
                 timing: TimingConfig {
                     interval_ms,
                     jitter_ms: 0,
-                    timeout_ms: 5_000,
+                    timeout_ms,
                 },
                 ..JobProfile::default()
             };
-            let engine = TabloomEngine::new(1000);
-            engine.start(profile).map_err(|e| e.to_string())?;
-            engine.wait_for_completion().await;
-            let snap = engine.snapshot();
-            Ok(serde_json::to_string_pretty(&snap).expect("EngineSnapshot is serializable"))
+            execute_profile(profile).await
         }
         "run-profile" => {
             let path = args
                 .get(2)
                 .ok_or_else(|| "missing profile path".to_string())?;
-            let raw = fs::read_to_string(path).map_err(|e| e.to_string())?;
-            let settings = AppSettings::from_json(&raw).map_err(|e| e.to_string())?;
-            let profile = settings
-                .profiles
-                .into_iter()
-                .find(|p| p.id == settings.active_profile_id)
-                .ok_or_else(|| "active profile not found".to_string())?;
-            let engine = TabloomEngine::new(1000);
-            engine.start(profile).map_err(|e| e.to_string())?;
-            engine.wait_for_completion().await;
-            let snap = engine.snapshot();
-            Ok(serde_json::to_string_pretty(&snap).expect("EngineSnapshot is serializable"))
+            if path == "--help" || path == "-h" {
+                return Ok(CliOutcome::Ok(CLI_HELP.to_string()));
+            }
+            if args.len() > 3 {
+                return Err(format!("unexpected argument: {}", args[3]));
+            }
+            let meta = fs::metadata(path).map_err(io_err)?;
+            if meta.len() as usize > MAX_SETTINGS_JSON_BYTES {
+                return Err("profile file exceeds maximum allowed size".to_string());
+            }
+            let raw = fs::read_to_string(path).map_err(io_err)?;
+            let settings = AppSettings::from_json(&raw).map_err(tabloom_err)?;
+            let profile = extract_active_profile(settings)?;
+            execute_profile(profile).await
         }
         cmd => Err(format!("unknown command: {cmd}")),
+    }
+}
+
+pub async fn run_cli(args: &[String]) -> Result<String, String> {
+    match run_cli_with_outcome(args).await? {
+        CliOutcome::Ok(out) | CliOutcome::Interrupted(out) => Ok(out),
     }
 }
 
 #[tokio::main]
 async fn main() -> ExitCode {
     let args: Vec<String> = env::args().collect();
-    match run_cli(&args).await {
-        Ok(out) => {
+    match run_cli_with_outcome(&args).await {
+        Ok(CliOutcome::Ok(out)) => {
             println!("{out}");
             ExitCode::SUCCESS
+        }
+        Ok(CliOutcome::Interrupted(out)) => {
+            println!("{out}");
+            ExitCode::from(130)
         }
         Err(err) => {
             eprintln!("error: {err}");
@@ -137,15 +252,48 @@ mod tests {
         (format!("http://{addr}/"), handle)
     }
 
+    fn uniq_tmp(name: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("tabloom_{}_{name}", std::process::id()))
+    }
+
     #[tokio::test]
     async fn test_cli_commands_and_errors() {
         let help = run_cli(&["tabloom-cli".into()]).await.unwrap();
         assert!(help.contains("Tabloom v2 CLI"));
 
+        let ver = run_cli(&["tabloom-cli".into(), "--version".into()])
+            .await
+            .unwrap();
+        assert!(ver.contains("tabloom-cli"));
+
+        assert!(
+            run_cli(&["tabloom-cli".into(), "info".into(), "--help".into()])
+                .await
+                .unwrap()
+                .contains("Usage:")
+        );
+        assert!(
+            run_cli(&["tabloom-cli".into(), "run".into(), "--help".into()])
+                .await
+                .unwrap()
+                .contains("Usage:")
+        );
+        assert!(
+            run_cli(&["tabloom-cli".into(), "run-profile".into(), "--help".into()])
+                .await
+                .unwrap()
+                .contains("Usage:")
+        );
+
         let info = run_cli(&["tabloom-cli".into(), "info".into()])
             .await
             .unwrap();
         assert!(info.contains("supports_http_turbo"));
+        assert!(
+            run_cli(&["tabloom-cli".into(), "info".into(), "extra".into()])
+                .await
+                .is_err()
+        );
 
         let (url, server_handle) = mock_http(8).await;
         let run_out = run_cli(&[
@@ -159,13 +307,15 @@ mod tests {
             "1".into(),
             "--interval-ms".into(),
             "0".into(),
+            "--timeout-ms".into(),
+            "2000".into(),
         ])
         .await
         .unwrap();
         assert!(run_out.contains("\"completed_cycles\": 5"));
 
         // Profile runner
-        let tmp = std::env::temp_dir().join("tabloom_cli_test_profile.json");
+        let tmp = uniq_tmp("cli_test_profile.json");
         let mut settings = AppSettings::default();
         settings.profiles[0].urls = vec![url];
         settings.profiles[0].concurrency = 3;
@@ -180,58 +330,40 @@ mod tests {
         .await
         .unwrap();
         assert!(prof_out.contains("\"completed_cycles\": 3"));
-        let _ = std::fs::remove_file(&tmp);
-        server_handle.await.unwrap();
-
-        // Error branches
-        assert!(run_cli(&["tabloom-cli".into(), "unknown".into()])
-            .await
-            .is_err());
-        assert!(
-            run_cli(&["tabloom-cli".into(), "run".into(), "--bad".into()])
-                .await
-                .is_err()
-        );
-        assert!(run_cli(&[
-            "tabloom-cli".into(),
-            "run".into(),
-            "--concurrency".into(),
-            "x".into()
-        ])
-        .await
-        .is_err());
-        assert!(run_cli(&[
-            "tabloom-cli".into(),
-            "run".into(),
-            "--iterations".into(),
-            "x".into()
-        ])
-        .await
-        .is_err());
-        assert!(run_cli(&[
-            "tabloom-cli".into(),
-            "run".into(),
-            "--interval-ms".into(),
-            "x".into()
-        ])
-        .await
-        .is_err());
-        assert!(run_cli(&["tabloom-cli".into(), "run".into()])
-            .await
-            .is_err());
-        assert!(run_cli(&["tabloom-cli".into(), "run-profile".into()])
-            .await
-            .is_err());
         assert!(run_cli(&[
             "tabloom-cli".into(),
             "run-profile".into(),
-            "/nonexistent_tabloom.json".into()
+            tmp.to_string_lossy().to_string(),
+            "extra".into(),
         ])
         .await
         .is_err());
+        let _ = std::fs::remove_file(&tmp);
+        server_handle.await.unwrap();
+
+        // Error branches & missing flag values
+        for err_args in [
+            vec!["tabloom-cli", "unknown"],
+            vec!["tabloom-cli", "run", "--bad"],
+            vec!["tabloom-cli", "run", "--url"],
+            vec!["tabloom-cli", "run", "--concurrency"],
+            vec!["tabloom-cli", "run", "--concurrency", "x"],
+            vec!["tabloom-cli", "run", "--iterations"],
+            vec!["tabloom-cli", "run", "--iterations", "x"],
+            vec!["tabloom-cli", "run", "--interval-ms"],
+            vec!["tabloom-cli", "run", "--interval-ms", "x"],
+            vec!["tabloom-cli", "run", "--timeout-ms"],
+            vec!["tabloom-cli", "run", "--timeout-ms", "x"],
+            vec!["tabloom-cli", "run"],
+            vec!["tabloom-cli", "run-profile"],
+            vec!["tabloom-cli", "run-profile", "/nonexistent_tabloom.json"],
+        ] {
+            let owned: Vec<String> = err_args.into_iter().map(String::from).collect();
+            assert!(run_cli(&owned).await.is_err());
+        }
 
         // Invalid JSON profile file
-        let tmp_invalid_json = std::env::temp_dir().join("tabloom_cli_invalid_json.json");
+        let tmp_invalid_json = uniq_tmp("cli_invalid_json.json");
         std::fs::write(&tmp_invalid_json, "{not-valid-json").unwrap();
         assert!(run_cli(&[
             "tabloom-cli".into(),
@@ -242,34 +374,30 @@ mod tests {
         .is_err());
         let _ = std::fs::remove_file(&tmp_invalid_json);
 
-        // Missing active profile ID
-        let tmp_bad = std::env::temp_dir().join("tabloom_cli_missing_active.json");
-        let s_bad = AppSettings {
-            active_profile_id: "missing-id".into(),
+        // Oversized profile file rejected
+        let huge_path = uniq_tmp("cli_huge.json");
+        std::fs::write(&huge_path, vec![b' '; MAX_SETTINGS_JSON_BYTES + 1]).unwrap();
+        assert!(run_cli(&[
+            "tabloom-cli".into(),
+            "run-profile".into(),
+            huge_path.to_string_lossy().to_string()
+        ])
+        .await
+        .is_err());
+        let _ = std::fs::remove_file(&huge_path);
+
+        // Platform validation & active profile helper branches
+        let cdp_prof = JobProfile {
+            engine_mode: EngineMode::PooledCdp,
             ..Default::default()
         };
-        std::fs::write(&tmp_bad, s_bad.to_json().unwrap()).unwrap();
-        assert!(run_cli(&[
-            "tabloom-cli".into(),
-            "run-profile".into(),
-            tmp_bad.to_string_lossy().to_string()
-        ])
-        .await
-        .is_err());
-        let _ = std::fs::remove_file(&tmp_bad);
+        assert!(validate_profile_for_platform(TargetPlatform::Android, &cdp_prof).is_err());
 
-        // Valid JSON but invalid active profile (empty URLs -> engine.start fails)
-        let tmp_invalid_prof = std::env::temp_dir().join("tabloom_cli_invalid_prof.json");
-        let mut s_invalid_prof = AppSettings::default();
-        s_invalid_prof.profiles[0].urls.clear();
-        std::fs::write(&tmp_invalid_prof, s_invalid_prof.to_json().unwrap()).unwrap();
-        assert!(run_cli(&[
-            "tabloom-cli".into(),
-            "run-profile".into(),
-            tmp_invalid_prof.to_string_lossy().to_string()
-        ])
-        .await
-        .is_err());
-        let _ = std::fs::remove_file(&tmp_invalid_prof);
+        let bad_settings = AppSettings {
+            active_profile_id: "missing".to_string(),
+            ..Default::default()
+        };
+        assert!(extract_active_profile(bad_settings).is_err());
+        assert!(TabloomEngine::new(4).stop().await.is_err());
     }
 }

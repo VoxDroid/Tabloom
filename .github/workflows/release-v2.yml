@@ -12,21 +12,26 @@ on:
         default: 'v2.0.0-preview'
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
   build-desktop:
     name: Desktop Installer (${{ matrix.platform }})
+    permissions:
+      contents: write
     strategy:
       fail-fast: false
       matrix:
         include:
           - platform: ubuntu-22.04
             args: ''
+            targets: ''
           - platform: macos-latest
-            args: ''
+            args: '--target universal-apple-darwin'
+            targets: 'aarch64-apple-darwin, x86_64-apple-darwin'
           - platform: windows-latest
             args: ''
+            targets: ''
     runs-on: ${{ matrix.platform }}
     steps:
       - uses: actions/checkout@v4
@@ -35,6 +40,11 @@ jobs:
           node-version: 20
           cache: npm
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.targets }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
       - name: Install Linux WebKitGTK & AppImage dependencies
         if: runner.os == 'Linux'
         run: |
@@ -53,7 +63,7 @@ jobs:
             Lightweight, high-concurrency tab and browser automation tool built with **Rust, Tauri v2, and Svelte 5**.
             - **3-Tier Rust Async Engine**: `http_turbo` (1,000+ async HTTP workers), `pooled_cdp` (100x+ multiplexed CDP tabs), and `dedicated_window` / Android Remote CDP Bridge
             - **Automation & Safety**: Proxy pool rotation, built-in resource blocking, action recipes, live `sysinfo` telemetry, and RAM/CPU auto-throttle guardrails
-            - **Cross-Platform**: Windows, macOS, Linux installers + Signed Android APK + Headless VPS CLI
+            - **Cross-Platform**: Windows, universal macOS, Linux installers + Signed Android APK (API 35 / 16 KB page-size aligned) + Headless VPS CLI + `SHA256SUMS.txt`
           releaseDraft: true
           prerelease: false
           args: ${{ matrix.args }}
@@ -71,39 +81,76 @@ jobs:
         with:
           distribution: temurin
           java-version: 17
-      - name: Install Android NDK & Build Tools
+      - name: Install Android API 35 SDK, Build Tools & NDK 27
         run: |
           ANDROID_SDK="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
           SDKMANAGER="$(find "$ANDROID_SDK/cmdline-tools" -name sdkmanager -type f | sort -V | tail -n 1)"
           echo "Using sdkmanager: $SDKMANAGER"
           yes | "$SDKMANAGER" --licenses >/dev/null || true
-          "$SDKMANAGER" "platform-tools" "platforms;android-34" "build-tools;34.0.0" "ndk;26.3.11579264"
+          "$SDKMANAGER" "platform-tools" "platforms;android-35" "build-tools;35.0.0" "ndk;27.2.12479018"
           echo "ANDROID_HOME=$ANDROID_SDK" >> "$GITHUB_ENV"
-          echo "NDK_HOME=$ANDROID_SDK/ndk/26.3.11579264" >> "$GITHUB_ENV"
-          echo "ANDROID_NDK_HOME=$ANDROID_SDK/ndk/26.3.11579264" >> "$GITHUB_ENV"
+          echo "NDK_HOME=$ANDROID_SDK/ndk/27.2.12479018" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$ANDROID_SDK/ndk/27.2.12479018" >> "$GITHUB_ENV"
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-linux-android
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri
+          key: android-apk-release
       - run: npm ci
       - run: npm run build
-      - name: Initialize & Build Android APK
+      - name: Initialize & Build Android APK (16 KB page-size aligned)
+        env:
+          RUSTFLAGS: "-C link-arg=-Wl,-z,max-page-size=16384"
         run: |
-          npx --yes @tauri-apps/cli@2 android init --ci
+          npx --yes @tauri-apps/cli@2.5.0 android init --ci
           cp -r src-tauri/icons/android/* src-tauri/gen/android/app/src/main/res/ || true
           python3 - <<'PY'
           from pathlib import Path
+          import xml.etree.ElementTree as ET
+
+          ANDROID_NS = "http://schemas.android.com/apk/res/android"
+          ET.register_namespace("android", ANDROID_NS)
+
+          res_xml = Path("src-tauri/gen/android/app/src/main/res/xml")
+          res_xml.mkdir(parents=True, exist_ok=True)
+          (res_xml / "network_security_config.xml").write_text(
+              '<?xml version="1.0" encoding="utf-8"?>\n'
+              '<network-security-config>\n'
+              '    <base-config cleartextTrafficPermitted="false" />\n'
+              '    <domain-config cleartextTrafficPermitted="true">\n'
+              '        <domain includeSubdomains="false">localhost</domain>\n'
+              '        <domain includeSubdomains="false">127.0.0.1</domain>\n'
+              '        <domain includeSubdomains="false">10.0.2.2</domain>\n'
+              '    </domain-config>\n'
+              '</network-security-config>\n',
+              encoding="utf-8",
+          )
+
           manifest_path = Path("src-tauri/gen/android/app/src/main/AndroidManifest.xml")
-          xml = manifest_path.read_text(encoding="utf-8")
+          tree = ET.parse(manifest_path)
+          root = tree.getroot()
+          name_attr = f"{{{ANDROID_NS}}}name"
+          existing_perms = {
+              el.attrib.get(name_attr)
+              for el in root.findall("uses-permission")
+          }
           for perm in (
-              '<uses-permission android:name="android.permission.INTERNET" />',
-              '<uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />',
+              "android.permission.INTERNET",
+              "android.permission.ACCESS_NETWORK_STATE",
           ):
-              if perm not in xml:
-                  xml = xml.replace("<application", f"    {perm}\n    <application", 1)
-          if 'android:usesCleartextTraffic=' not in xml:
-              xml = xml.replace("<application", '<application android:usesCleartextTraffic="true"', 1)
-          manifest_path.write_text(xml, encoding="utf-8")
-          print("Patched AndroidManifest.xml:\n" + xml)
+              if perm not in existing_perms:
+                  el = ET.Element("uses-permission", {name_attr: perm})
+                  root.insert(0, el)
+
+          app_el = root.find("application")
+          if app_el is None:
+              raise SystemExit("Missing <application> element in AndroidManifest.xml")
+          app_el.attrib.pop(f"{{{ANDROID_NS}}}usesCleartextTraffic", None)
+          app_el.attrib[f"{{{ANDROID_NS}}}networkSecurityConfig"] = "@xml/network_security_config"
+          tree.write(manifest_path, encoding="utf-8", xml_declaration=True)
+          print("Patched AndroidManifest.xml via ElementTree with scoped network_security_config.xml")
           PY
           MAIN_ACTIVITY="src-tauri/gen/android/app/src/main/java/dev/voxdroid/tabloom/MainActivity.kt"
           cat <<'KOTLIN' > "$MAIN_ACTIVITY"
@@ -134,16 +181,17 @@ jobs:
           }
           KOTLIN
           sed -i 's/^          //' "$MAIN_ACTIVITY"
-          npx --yes @tauri-apps/cli@2 android build --apk --target aarch64
-      - name: Zipalign & Sign Android APK
+          npx --yes @tauri-apps/cli@2.5.0 android build --apk --target aarch64
+      - name: Zipalign (16 KB) & Sign Android APK
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+          EVENT_NAME: ${{ github.event_name }}
         run: |
           set -euo pipefail
-          BUILD_TOOLS="$ANDROID_HOME/build-tools/34.0.0"
+          BUILD_TOOLS="$ANDROID_HOME/build-tools/35.0.0"
           UNSIGNED_APK="$(find src-tauri/gen/android/app/build/outputs/apk -name '*.apk' -type f | head -n 1)"
           if [ -z "$UNSIGNED_APK" ]; then
             echo "No APK found to sign" >&2
@@ -155,15 +203,19 @@ jobs:
           mkdir -p "$OUT_DIR"
           ALIGNED_APK="$OUT_DIR/aligned.apk"
           SIGNED_APK="$OUT_DIR/Tabloom_${VERSION}_android-arm64.apk"
-
-          "$BUILD_TOOLS/zipalign" -f -p 4 "$UNSIGNED_APK" "$ALIGNED_APK"
-
           KS_PATH="$RUNNER_TEMP/tabloom-release.jks"
-          if [ -n "${ANDROID_KEYSTORE_BASE64:-}" ]; then
+          trap 'rm -f "$KS_PATH" "$ALIGNED_APK"' EXIT
+
+          "$BUILD_TOOLS/zipalign" -f -P 16 4 "$UNSIGNED_APK" "$ALIGNED_APK"
+
+          if [ -n "${ANDROID_KEYSTORE_BASE64:-}" ] && [ -n "${ANDROID_KEYSTORE_PASSWORD:-}" ] && [ -n "${ANDROID_KEY_ALIAS:-}" ] && [ -n "${ANDROID_KEY_PASSWORD:-}" ]; then
             printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 --decode > "$KS_PATH"
             KS_PASS="$ANDROID_KEYSTORE_PASSWORD"
             KEY_ALIAS="$ANDROID_KEY_ALIAS"
             KEY_PASS="$ANDROID_KEY_PASSWORD"
+          elif [ "$EVENT_NAME" = "push" ]; then
+            echo "ERROR: Android signing secrets are required for tagged releases." >&2
+            exit 1
           else
             KS_PASS="tabloom-ephemeral-signing-key"
             KEY_ALIAS="tabloom-ephemeral"
@@ -193,7 +245,6 @@ jobs:
             "$ALIGNED_APK"
 
           "$BUILD_TOOLS/apksigner" verify --verbose "$SIGNED_APK"
-          rm -f "$KS_PATH" "$ALIGNED_APK"
       - name: Upload Signed Android APK Artifact
         uses: actions/upload-artifact@v4
         with:
@@ -219,10 +270,47 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
       - name: Build release CLI binary
         run: cargo build --release -p tabloom-cli
+      - name: Stage named CLI binary
+        shell: bash
+        run: |
+          mkdir -p dist-cli
+          cp "target/release/${{ matrix.bin }}" "dist-cli/${{ matrix.artifact }}"
       - name: Upload CLI binary artifact
         uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.artifact }}
-          path: target/release/${{ matrix.bin }}
+          path: dist-cli/${{ matrix.artifact }}
+
+  publish-release-assets:
+    name: Attach APK, CLI Binaries & SHA256SUMS to Release
+    needs: [build-desktop, build-android-apk, build-headless-cli]
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download Android APK and CLI artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-extras
+          merge-multiple: true
+      - name: Upload APK, CLI binaries, and SHA256SUMS.txt to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.event_name == 'push' && github.ref_name || inputs.tag_name }}
+        run: |
+          set -euo pipefail
+          ls -la release-extras
+          gh release upload "$TAG" release-extras/* --clobber --repo "${{ github.repository }}"
+
+          mkdir -p all-assets
+          gh release download "$TAG" --dir all-assets --clobber --repo "${{ github.repository }}"
+          rm -f all-assets/SHA256SUMS.txt
+          (
+            cd all-assets
+            sha256sum * > ../SHA256SUMS.txt
+          )
+          cat SHA256SUMS.txt
+          gh release upload "$TAG" SHA256SUMS.txt --clobber --repo "${{ github.repository }}"

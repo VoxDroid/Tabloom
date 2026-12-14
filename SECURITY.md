@@ -9,7 +9,7 @@ The security of **Tabloom** is a top priority. This document outlines supported 
 | `v2.x` (`v2.0.0-beta.1`+, Latest) | ✅ Actively supported |
 | `v1.x` (Legacy Advanced Tab Manager) | ❌ Retired — removed from Releases; please upgrade to v2 |
 
-Download the latest release from [GitHub Releases](https://github.com/VoxDroid/Tabloom/releases/latest).
+Download the latest release and verify `SHA256SUMS.txt` from [GitHub Releases](https://github.com/VoxDroid/Tabloom/releases/latest).
 
 ## Reporting a Vulnerability
 
@@ -28,11 +28,12 @@ For non-sensitive security hardening suggestions, you may also use the **Securit
 
 ## Security Practices
 
-- **Memory-Safe Async Core**: Engine execution, WebSocket CDP framing, proxy URI validation, and config deserialization are implemented in safe Rust (`crates/tabloom-core`).
-- **Tauri v2 Capability Scoping**: Frontend-to-backend permissions are explicitly declared in `src-tauri/capabilities/default.json`.
-- **Resource Guardrails**: Built-in `sysinfo` CPU/RAM guardrails prevent runaway worker exhaustion.
-- **No Credential Storage in Logs**: Ring-buffer logs avoid leaking sensitive credentials; users should still review exported logs before sharing them publicly.
-- **Least Privilege**: Avoid exposing remote Chromium CDP endpoints to untrusted public networks without authentication or SSH tunneling.
+- **Memory-Safe Async Core**: Engine execution, WebSocket CDP framing, proxy URI validation, and config deserialization are implemented in safe Rust (`crates/tabloom-core`) with bounded response body draining (`16 MiB`) and per-cycle timeouts.
+- **Tauri v2 CSP & Capability Scoping**: Frontend-to-backend permissions are explicitly declared in `src-tauri/capabilities/default.json`, and `src-tauri/tauri.conf.json` enforces a strict Content Security Policy (`default-src 'self'`).
+- **Scoped Android Network Security**: The Android APK uses `res/xml/network_security_config.xml` with cleartext disabled globally and permitted only for loopback/emulator targets (`localhost`, `127.0.0.1`, `10.0.2.2`).
+- **Automatic Credential Redaction**: Proxy and target URL credentials (`user:pass@host`) are redacted before entering ring-buffer logs or worker snapshots. Users should still review exported logs before sharing them publicly.
+- **Release Integrity**: Tagged releases fail fast if Android signing secrets are missing and publish `SHA256SUMS.txt` alongside all desktop, Android, and CLI artifacts.
+- **Least Privilege & Recipe Caution**: Avoid exposing remote Chromium CDP endpoints to untrusted public networks without authentication or SSH tunneling, and only execute `eval_js` action recipes from trusted profiles.
 
 ---
 

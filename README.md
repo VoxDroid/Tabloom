@@ -6,7 +6,7 @@
 
 <p align="center">
   <strong>Lightweight, high-concurrency tab and browser automation tool</strong><br />
-  Built with <strong>Rust, Tauri v2, and Svelte 5</strong> to run <strong>100x+ pooled CDP tabs</strong> or <strong>1,000+ async HTTP tasks</strong> with proxy rotation, resource blocking, action recipes, and auto-throttle guardrails across Windows, macOS, Linux, Android, and headless VPS CLI.
+  Built with <strong>Rust, Tauri v2, and Svelte 5</strong> to run <strong>100x+ pooled CDP tabs</strong> or <strong>1,000+ async HTTP tasks</strong> with proxy rotation, resource blocking, action recipes, and live telemetry guardrails across Windows, macOS, Linux, Android, and headless VPS CLI.
 </p>
 
 <p align="center">
@@ -51,7 +51,7 @@ Tabloom (formerly *Advanced Tab Manager*) automates repetitive browser and web t
 | **Concurrency** | ~10 browser instances | **100x+ pooled CDP tabs** / **1,000+ HTTP Turbo workers** |
 | **Browser Protocol** | Selenium + ChromeDriver binaries | Direct WebSocket **CDP** (`tokio-tungstenite`) & async **HTTP** (`reqwest`) |
 | **Platforms** | Windows, macOS, Linux | **Windows, macOS, Linux, Android (APK), Headless VPS CLI** |
-| **Resource Control** | Manual monitoring | Live `sysinfo` telemetry + automatic RAM/CPU throttle guardrails |
+| **Resource Control** | Manual monitoring | Live `sysinfo` telemetry + CPU/RAM concurrency guardrail recommendations |
 | **Test Coverage** | Partial unit tests | **100.00% line & function coverage** enforced in CI (Rust + Svelte) |
 
 ---
@@ -61,22 +61,22 @@ Tabloom (formerly *Advanced Tab Manager*) automates repetitive browser and web t
 The core engine (`crates/tabloom-core`) is decoupled from the UI so the exact same engine powers the desktop app, Android app, and headless VPS CLI:
 
 1. **`http_turbo` (HTTP Turbo — `reqwest` + `tokio`)**
-   - Pure async Rust worker pool with zero browser overhead.
+   - Pure async Rust worker pool with zero browser overhead, singleflight TTL DNS caching, bounded socket concurrency, automatic HTTP/1.1 fallback, and bounded response draining (`16 MiB`).
    - Designed for high-volume page pings, endpoint checks, cache warming, and 1,000+ concurrent refresh cycles at minimal memory usage.
 2. **`pooled_cdp` (Pooled CDP — `tokio-tungstenite`)**
    - Connects directly to Chromium's DevTools WebSocket endpoint—no ChromeDriver required.
-   - Multiplexes isolated `BrowserContext` sessions inside a shared browser process for 100+ concurrent tabs.
+   - Multiplexes isolated `BrowserContext` sessions inside a shared browser process for 100+ concurrent tabs with handshake/response timeouts.
    - Supports built-in resource blocking (`Network.setBlockedURLs` for images, media, fonts, stylesheets, trackers), custom User-Agent overrides, proxy pool rotation, and no-code action recipes.
 3. **`dedicated_window` (Dedicated Window / Remote CDP Bridge)**
    - Classic one-browser-per-instance desktop workflow when full window visibility is needed.
    - On **Android**, operates as a **Remote CDP Bridge** (`ws://` / `wss://`), letting you control a desktop or VPS Chromium pool from mobile.
 
 ### Automation & Safety Controls
-- **Auto-Throttle Guardrails**: Continuously monitors host CPU and memory via `sysinfo` and dynamically throttles or pauses worker spawning when thresholds are exceeded.
-- **Proxy Pool Rotation**: Supports `round_robin`, `random`, and `per_worker` rotation strategies with URI validation.
+- **Telemetry & Guardrails**: Continuously monitors host CPU and memory via `sysinfo`, computes safe concurrency recommendations (`recommend_safe_concurrency`), and surfaces live throttle warnings when thresholds are exceeded.
+- **Proxy Pool Rotation**: Supports `round_robin`, `random`, and `per_worker` rotation strategies with URI validation and automatic credential redaction in logs and worker snapshots.
 - **No-Code Action Recipes**: Composable per-cycle steps (`navigate`, `wait`, `click`, `scroll`, `eval_js`).
 - **Chromium Flags**: Full support for all 9 flags (`headless`, `disable_gpu`, `incognito`, `disable_extensions`, `start_maximized`, `disable_notifications`, `disable_web_security`, `no_sandbox`, `disable_dev_shm`) plus custom `extra_args`.
-- **Ring-Buffer Logger**: Bounded, lock-safe log ring buffer with level filtering and plain-text export.
+- **Ring-Buffer Logger**: Bounded, lock-safe log ring buffer with level filtering, credential redaction, and plain-text export.
 
 ---
 
@@ -86,7 +86,7 @@ The core engine (`crates/tabloom-core`) is decoupled from the UI so the exact sa
   - **Deck**: Launch, pause, resume, and emergency-stop active runs with live worker throughput.
   - **Profiles**: Create, edit, import, export, and switch automation profiles.
   - **Engine**: Select `http_turbo`, `pooled_cdp`, or `dedicated_window`, configure resource blocking, proxy pools, timing jitter, and Chromium flags.
-  - **Telemetry**: Live CPU, RAM, and worker metrics with auto-throttle guardrail configuration.
+  - **Telemetry**: Live CPU, RAM, and worker metrics with guardrail threshold configuration.
   - **Logs**: Real-time filterable ring-buffer logs with one-click text export.
   - **Settings**: Theme switcher, language switcher, and v1 JSON settings import.
   - **About**: Platform capabilities, version info, and project links.
@@ -102,23 +102,24 @@ The core engine (`crates/tabloom-core`) is decoupled from the UI so the exact sa
 
 ## Installation & Downloads
 
-Download the latest binaries from [GitHub Releases](https://github.com/VoxDroid/Tabloom/releases/latest):
+Download the latest binaries and `SHA256SUMS.txt` from [GitHub Releases](https://github.com/VoxDroid/Tabloom/releases/latest):
 
 | Platform | Available Packages |
 | :--- | :--- |
 | **Windows** | `Tabloom_*_x64_en-US.msi`, `Tabloom_*_x64-setup.exe` |
-| **macOS (Apple Silicon)** | `Tabloom_*_aarch64.dmg`, `Tabloom_aarch64.app.tar.gz` |
+| **macOS (Universal)** | `Tabloom_*_universal.dmg`, `Tabloom_universal.app.tar.gz` |
 | **Linux** | `Tabloom_*_amd64.AppImage`, `Tabloom_*_amd64.deb`, `Tabloom-*-1.x86_64.rpm` |
-| **Android (ARM64)** | `Tabloom_*_android-arm64.apk` (signed with APK Signature Scheme v2/v3) |
+| **Android (ARM64)** | `Tabloom_*_android-arm64.apk` (API 35, 16 KB page-size aligned, signed v1/v2/v3) |
 | **Headless VPS CLI** | `tabloom-cli-linux-x86_64`, `tabloom-cli-macos-arm64`, `tabloom-cli-windows-x86_64.exe` |
+| **Checksums** | `SHA256SUMS.txt` (verify with `sha256sum -c SHA256SUMS.txt`) |
 
-> **Note on Code Signing**: Desktop installers (Windows/macOS) are currently unsigned—you may need to allow installation from unidentified developers. The Android APK is self-signed with a persistent release key (v2/v3); enable **Install unknown apps** on your device to sideload it.
+> **Note on Code Signing**: Desktop installers (Windows/macOS) are currently unsigned—you may need to allow installation from unidentified developers. The Android APK is self-signed with a persistent release key (v1/v2/v3); enable **Install unknown apps** on your device to sideload it.
 
 ---
 
 ## Headless VPS CLI (`tabloom-cli`)
 
-Run Tabloom profiles 24/7 on a Linux VPS, macOS server, or Windows machine without a GUI:
+Run Tabloom profiles 24/7 on a Linux VPS, macOS server, or Windows machine without a GUI (`Ctrl+C` triggers graceful engine shutdown with exit code `130`):
 
 ```bash
 # Inspect detected platform, capabilities, and engine defaults
@@ -129,7 +130,16 @@ tabloom-cli run \
   --url https://example.com \
   --concurrency 100 \
   --iterations 5 \
-  --interval-ms 500
+  --interval-ms 500 \
+  --timeout-ms 15000
+
+# Run with a proxy pool or CDP endpoint
+tabloom-cli run \
+  --url https://example.com \
+  --mode pooled_cdp \
+  --cdp-endpoint ws://127.0.0.1:9222/devtools/browser/... \
+  --concurrency 10 \
+  --iterations 3
 
 # Run a saved or exported Tabloom profile JSON file
 tabloom-cli run-profile ./my-profile.json
@@ -155,6 +165,7 @@ Tabloom/
 ├── src-tauri/                # Tauri v2 desktop & Android mobile host, IPC commands, native icons
 ├── src/
 │   ├── App.svelte            # Svelte 5 interface
+│   ├── App.test.ts           # Component & interaction test suite
 │   ├── app.css               # UI styles & theme variables
 │   └── lib/                  # Typed Tauri IPC bridge, themes, i18n, icon manifest, Vitest suite
 ├── scripts/blender/
@@ -176,7 +187,7 @@ Tabloom/
   sudo apt-get update && sudo apt-get install -y \
     libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
   ```
-- **Optional (Android APK builds)**: Java 17, Android SDK (`platform-tools`, `platforms;android-34`, `build-tools;34.0.0`, `ndk;26.3.11579264`), and `rustup target add aarch64-linux-android`
+- **Optional (Android APK builds)**: Java 17, Android SDK (`platform-tools`, `platforms;android-35`, `build-tools;35.0.0`, `ndk;27.2.12479018`), and `rustup target add aarch64-linux-android`
 - **Optional (Regenerating icons)**: Blender 4.x (`blender --background --python scripts/blender/render_icons.py`)
 
 ### Local Development & Verification
@@ -198,6 +209,10 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 cargo llvm-cov --workspace --summary-only --fail-under-lines 100
+
+# Tauri v2 backend Clippy and unit tests
+cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+cargo test --manifest-path src-tauri/Cargo.toml
 
 # Build release desktop installers or headless CLI
 npm run tauri build

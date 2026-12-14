@@ -790,7 +790,7 @@ async fn test_stop_while_paused_and_stop_during_delay() {
         timing: TimingConfig {
             interval_ms: 5_000,
             jitter_ms: 0,
-            timeout_ms: 2_000,
+            timeout_ms: 4_000,
         },
         ..JobProfile::default()
     };
@@ -816,7 +816,7 @@ async fn test_stop_while_paused_and_stop_during_delay() {
         timing: TimingConfig {
             interval_ms: 0,
             jitter_ms: 0,
-            timeout_ms: 2_000,
+            timeout_ms: 4_000,
         },
         ..JobProfile::default()
     };
@@ -1054,4 +1054,345 @@ async fn test_start_bad_proxy_and_stagger_stop() {
     assert_eq!(engine.snapshot().workers[0].status, WorkerStatus::Stopped);
     let _ = done_tx.send(());
     stall.await.unwrap();
+}
+
+#[tokio::test]
+async fn test_validation_redaction_and_logger_debug_coverage() {
+    use tabloom_core::config::MAX_SETTINGS_JSON_BYTES;
+    use tabloom_core::proxy::redact_url_credentials;
+    use tabloom_core::GuardrailConfig;
+
+    // redact_url_credentials across valid URL, malformed scheme://creds@rest, and bare creds@rest
+    assert_eq!(
+        redact_url_credentials("http://alice:secret@127.0.0.1:8080/path"),
+        "http://***@127.0.0.1:8080/path"
+    );
+    assert_eq!(
+        redact_url_credentials("http://alice:secret@[::1"),
+        "http://***@[::1"
+    );
+    assert_eq!(redact_url_credentials("//alice:secret@bad"), "***@bad");
+
+    // Proxy port 0 rejected
+    let port_zero_proxy = ProxyPoolConfig {
+        enabled: true,
+        rotation: ProxyRotation::RoundRobin,
+        proxies: vec!["http://127.0.0.1:0".into()],
+    };
+    assert!(ProxySelector::from_config(&port_zero_proxy).is_err());
+
+    // LogLevel::Debug in export_text
+    let logger = LogBuffer::new(10);
+    logger.push(LogLevel::Debug, Some(0), "debug trace");
+    assert!(logger.export_text().contains("[DEBUG][W0] debug trace"));
+
+    // GuardrailConfig::validate
+    let bad_ram = GuardrailConfig {
+        auto_throttle: true,
+        max_ram_percent: 0.0,
+        max_cpu_percent: 50.0,
+    };
+    assert!(bad_ram.validate().is_err());
+    let bad_cpu = GuardrailConfig {
+        auto_throttle: true,
+        max_ram_percent: 50.0,
+        max_cpu_percent: 120.0,
+    };
+    assert!(bad_cpu.validate().is_err());
+
+    // JobProfile::validate edge cases
+    let mut p = JobProfile {
+        urls: vec!["https://example.com/\x01".into()],
+        ..Default::default()
+    };
+    assert!(p.validate().is_err());
+
+    p.urls = vec!["http://".into()];
+    assert!(p.validate().is_err());
+
+    p.urls = vec!["http://example.com:0".into()];
+    assert!(p.validate().is_err());
+
+    p = JobProfile::default();
+    p.timing.interval_ms = 400_000;
+    assert!(p.validate().is_err());
+
+    p = JobProfile::default();
+    p.user_agents = vec!["Bad\nUA".into()];
+    assert!(p.validate().is_err());
+
+    p = JobProfile::default();
+    p.engine_mode = EngineMode::PooledCdp;
+    p.cdp_endpoint = Some("ws://".into());
+    assert!(p.validate().is_err());
+
+    p.cdp_endpoint = Some("ws://127.0.0.1:0/devtools".into());
+    assert!(p.validate().is_err());
+
+    // AppSettings::validate & size limits
+    let mut s = AppSettings {
+        font_size: 8,
+        ..Default::default()
+    };
+    assert!(s.validate().is_err());
+
+    s = AppSettings::default();
+    s.active_profile_id = "missing-id".into();
+    assert!(s.validate().is_err());
+
+    let huge = " ".repeat(MAX_SETTINGS_JSON_BYTES + 1);
+    assert!(AppSettings::from_json(&huge).is_err());
+    assert!(AppSettings::from_legacy_v1_json(&huge).is_err());
+}
+
+#[tokio::test]
+async fn test_dedicated_window_mode_and_finished_lifecycle_and_cdp_close() {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio::net::TcpListener;
+    use tokio_tungstenite::tungstenite::Message;
+
+    // 1. CDP server that immediately sends Close frame after receiving first command
+    let close_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let close_addr = close_listener.local_addr().unwrap();
+    let close_srv = tokio::spawn(async move {
+        let (stream, _) = close_listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+        if let Some(Ok(_)) = ws.next().await {
+            let _ = ws.send(Message::Close(None)).await;
+        }
+    });
+    let client = CdpClient::new(format!("ws://{close_addr}/"), 2_000);
+    let err = client
+        .run_isolated_tab_cycle(
+            "https://example.com",
+            None,
+            None,
+            &ResourceBlockConfig::default(),
+            &[],
+        )
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("closed"));
+    close_srv.await.unwrap();
+
+    // 2. Mock CDP server handling Target.createBrowserContext -> DedicatedWindow engine run
+    let cdp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let cdp_addr = cdp_listener.local_addr().unwrap();
+    let cdp_srv = tokio::spawn(async move {
+        let (stream, _) = cdp_listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+        while let Some(Ok(msg)) = ws.next().await {
+            if let Message::Text(txt) = msg {
+                let v: serde_json::Value = serde_json::from_str(&txt).unwrap();
+                let id = v["id"].as_u64().unwrap();
+                let method = v["method"].as_str().unwrap();
+                let res = match method {
+                    "Target.createBrowserContext" => {
+                        serde_json::json!({ "id": id, "result": { "browserContextId": "ctx-1" } })
+                    }
+                    "Target.createTarget" => {
+                        serde_json::json!({ "id": id, "result": { "targetId": "tgt-1" } })
+                    }
+                    "Target.attachToTarget" => {
+                        serde_json::json!({ "id": id, "result": { "sessionId": "ses-1" } })
+                    }
+                    _ => serde_json::json!({ "id": id, "result": {} }),
+                };
+                let _ = ws.send(Message::Text(res.to_string().into())).await;
+                if method == "Target.disposeBrowserContext" {
+                    break;
+                }
+            }
+        }
+    });
+
+    let engine = TabloomEngine::new(50);
+    let prof = JobProfile {
+        urls: vec!["https://example.com".into()],
+        concurrency: 1,
+        iterations: 1,
+        engine_mode: EngineMode::DedicatedWindow,
+        cdp_endpoint: Some(format!("ws://{cdp_addr}/")),
+        timing: TimingConfig {
+            interval_ms: 0,
+            jitter_ms: 0,
+            timeout_ms: 4_000,
+        },
+        ..Default::default()
+    };
+    engine.start(prof).unwrap();
+    engine.wait_for_completion().await;
+    // Second wait_for_completion when already finished
+    engine.wait_for_completion().await;
+
+    // Lifecycle calls after workers naturally finished return NotRunning
+    assert!(matches!(engine.pause(), Err(TabloomError::NotRunning)));
+    assert!(matches!(engine.resume(), Err(TabloomError::NotRunning)));
+    assert!(matches!(engine.stop().await, Err(TabloomError::NotRunning)));
+    cdp_srv.await.unwrap();
+}
+
+#[tokio::test]
+async fn test_post_finish_controls_without_wait_and_cdp_ping_and_drop() {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+    use tokio_tungstenite::tungstenite::Message;
+
+    // 1. CDP server sends Ping before response, covering non-Text/Close WS frames
+    let ping_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ping_addr = ping_listener.local_addr().unwrap();
+    let ping_srv = tokio::spawn(async move {
+        let (stream, _) = ping_listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+        while let Some(Ok(msg)) = ws.next().await {
+            if let Message::Text(txt) = msg {
+                let v: serde_json::Value = serde_json::from_str(&txt).unwrap();
+                let id = v["id"].as_u64().unwrap();
+                let method = v["method"].as_str().unwrap();
+                if id == 1 {
+                    let _ = ws.send(Message::Ping(vec![1, 2, 3].into())).await;
+                }
+                let res = match method {
+                    "Target.createBrowserContext" => {
+                        serde_json::json!({ "id": id, "result": { "browserContextId": "ctx-1" } })
+                    }
+                    "Target.createTarget" => {
+                        serde_json::json!({ "id": id, "result": { "targetId": "tgt-1" } })
+                    }
+                    "Target.attachToTarget" => {
+                        serde_json::json!({ "id": id, "result": { "sessionId": "ses-1" } })
+                    }
+                    _ => serde_json::json!({ "id": id, "result": {} }),
+                };
+                let _ = ws.send(Message::Text(res.to_string().into())).await;
+                if method == "Target.disposeBrowserContext" {
+                    break;
+                }
+            }
+        }
+    });
+
+    let client = CdpClient::new(format!("ws://{ping_addr}/"), 2_000);
+    client
+        .run_isolated_tab_cycle(
+            "https://example.com",
+            None,
+            None,
+            &ResourceBlockConfig::default(),
+            &[],
+        )
+        .await
+        .unwrap();
+    ping_srv.await.unwrap();
+
+    // 2. CDP server accepts WS then abruptly drops stream (None from ws.next)
+    let drop_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let drop_addr = drop_listener.local_addr().unwrap();
+    let drop_srv = tokio::spawn(async move {
+        let (stream, _) = drop_listener.accept().await.unwrap();
+        let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+        let _ = ws.next().await;
+        drop(ws);
+    });
+    let drop_client = CdpClient::new(format!("ws://{drop_addr}/"), 2_000);
+    assert!(drop_client
+        .run_isolated_tab_cycle(
+            "https://example.com",
+            None,
+            None,
+            &ResourceBlockConfig::default(),
+            &[]
+        )
+        .await
+        .is_err());
+    drop_srv.await.unwrap();
+
+    // 3. 1-iteration HTTP job finishes naturally; without wait_for_completion(), pause/resume/stop return NotRunning and start() succeeds
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        for _ in 0..5 {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 512];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    )
+                    .await;
+            }
+        }
+    });
+
+    let prof = JobProfile {
+        urls: vec![format!("http://{addr}/")],
+        concurrency: 1,
+        iterations: 1,
+        engine_mode: EngineMode::HttpTurbo,
+        timing: TimingConfig {
+            interval_ms: 0,
+            jitter_ms: 0,
+            timeout_ms: 4_000,
+        },
+        ..Default::default()
+    };
+
+    let engine = TabloomEngine::new(50);
+    // Double pause/resume on active job exercises send_if_modified false branches
+    let long_prof = JobProfile {
+        urls: vec![format!("http://{addr}/")],
+        concurrency: 1,
+        iterations: 0,
+        engine_mode: EngineMode::HttpTurbo,
+        timing: TimingConfig {
+            interval_ms: 500,
+            jitter_ms: 0,
+            timeout_ms: 4_000,
+        },
+        ..Default::default()
+    };
+    engine.start(long_prof).unwrap();
+    engine.pause().unwrap();
+    engine.pause().unwrap();
+    engine.resume().unwrap();
+    engine.resume().unwrap();
+    engine.stop().await.unwrap();
+
+    // Start right after 1-iteration job finishes without wait_for_completion()
+    engine.start(prof.clone()).unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert!(!engine.is_running());
+    engine.start(prof.clone()).unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert!(matches!(engine.pause(), Err(TabloomError::NotRunning)));
+
+    engine.start(prof.clone()).unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert!(matches!(engine.resume(), Err(TabloomError::NotRunning)));
+
+    engine.start(prof.clone()).unwrap();
+    tokio::time::sleep(Duration::from_millis(80)).await;
+    assert!(matches!(engine.stop().await, Err(TabloomError::NotRunning)));
+    srv.abort();
+}
+
+#[tokio::test]
+async fn test_http_turbo_connection_refused_records_error() {
+    let net_eng = TabloomEngine::new(16);
+    let net_prof = JobProfile {
+        urls: vec!["http://127.0.0.1:1/".into()],
+        concurrency: 1,
+        iterations: 1,
+        engine_mode: EngineMode::HttpTurbo,
+        timing: TimingConfig {
+            interval_ms: 0,
+            jitter_ms: 0,
+            timeout_ms: 4_000,
+        },
+        ..Default::default()
+    };
+    net_eng.start(net_prof).unwrap();
+    net_eng.wait_for_completion().await;
+    assert_eq!(net_eng.snapshot().total_errors, 1);
 }

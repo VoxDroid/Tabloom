@@ -4,7 +4,7 @@ use std::time::Duration;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use tokio::net::TcpStream;
-use tokio::time::timeout;
+use tokio::time::{timeout, timeout_at, Instant};
 use tokio_tungstenite::{connect_async, tungstenite::Message, MaybeTlsStream, WebSocketStream};
 
 use crate::config::{ActionStep, ResourceBlockConfig};
@@ -74,8 +74,9 @@ impl CdpClient {
                 }
                 send_cdp_text(&mut ws, method, payload.to_string()).await?;
 
+                let deadline = Instant::now() + self.timeout_dur;
                 loop {
-                    let frame = timeout(self.timeout_dur, ws.next())
+                    let frame = timeout_at(deadline, ws.next())
                         .await
                         .map_err(|_| TabloomError::Cdp(format!("timeout waiting for {method}")))?
                         .ok_or_else(|| TabloomError::Cdp(format!("socket closed during {method}")))?
@@ -106,109 +107,107 @@ impl CdpClient {
             .ok_or_else(|| TabloomError::Cdp("missing browserContextId".to_string()))?
             .to_string();
 
-        let target_res = send_cmd(
-            "Target.createTarget",
-            json!({ "url": "about:blank", "browserContextId": browser_context_id }),
-            None,
-        )
-        .await?;
-        let target_id = target_res
-            .get("targetId")
-            .and_then(Value::as_str)
-            .ok_or_else(|| TabloomError::Cdp("missing targetId".to_string()))?
-            .to_string();
+        let cycle_result: Result<()> = async {
+            let target_res = send_cmd(
+                "Target.createTarget",
+                json!({ "url": "about:blank", "browserContextId": browser_context_id }),
+                None,
+            )
+            .await?;
+            let target_id = target_res
+                .get("targetId")
+                .and_then(Value::as_str)
+                .ok_or_else(|| TabloomError::Cdp("missing targetId".to_string()))?
+                .to_string();
 
-        let attach_res = send_cmd(
-            "Target.attachToTarget",
-            json!({ "targetId": target_id, "flatten": true }),
-            None,
-        )
-        .await?;
-        let session_id = attach_res
-            .get("sessionId")
-            .and_then(Value::as_str)
-            .ok_or_else(|| TabloomError::Cdp("missing sessionId".to_string()))?
-            .to_string();
+            let attach_res = send_cmd(
+                "Target.attachToTarget",
+                json!({ "targetId": target_id, "flatten": true }),
+                None,
+            )
+            .await?;
+            let session_id = attach_res
+                .get("sessionId")
+                .and_then(Value::as_str)
+                .ok_or_else(|| TabloomError::Cdp("missing sessionId".to_string()))?
+                .to_string();
 
-        let patterns = resource_block.to_cdp_patterns();
-        if !patterns.is_empty() {
-            send_cmd("Network.enable", json!({}), Some(&session_id)).await?;
+            let patterns = resource_block.to_cdp_patterns();
+            if !patterns.is_empty() {
+                send_cmd("Network.enable", json!({}), Some(&session_id)).await?;
+                send_cmd(
+                    "Network.setBlockedURLs",
+                    json!({ "urls": patterns }),
+                    Some(&session_id),
+                )
+                .await?;
+            }
+
+            if let Some(ua) = user_agent {
+                send_cmd(
+                    "Emulation.setUserAgentOverride",
+                    json!({ "userAgent": ua }),
+                    Some(&session_id),
+                )
+                .await?;
+            }
+
             send_cmd(
-                "Network.setBlockedURLs",
-                json!({ "urls": patterns }),
+                "Page.navigate",
+                json!({ "url": target_url }),
                 Some(&session_id),
             )
             .await?;
-        }
 
-        if let Some(ua) = user_agent {
-            send_cmd(
-                "Emulation.setUserAgentOverride",
-                json!({ "userAgent": ua }),
-                Some(&session_id),
-            )
-            .await?;
-        }
-
-        send_cmd(
-            "Page.navigate",
-            json!({ "url": target_url }),
-            Some(&session_id),
-        )
-        .await?;
-
-        for step in recipe {
-            match step {
-                ActionStep::WaitMs { ms } => {
-                    tokio::time::sleep(Duration::from_millis(*ms)).await;
-                }
-                ActionStep::ScrollY { pixels } => {
-                    let expr = format!("window.scrollBy(0, {pixels})");
-                    send_cmd(
-                        "Runtime.evaluate",
-                        json!({ "expression": expr }),
-                        Some(&session_id),
-                    )
-                    .await?;
-                }
-                ActionStep::ClickSelector { selector } => {
-                    let sel = json!(selector).to_string();
-                    let expr = format!("document.querySelector({sel})?.click()");
-                    send_cmd(
-                        "Runtime.evaluate",
-                        json!({ "expression": expr }),
-                        Some(&session_id),
-                    )
-                    .await?;
-                }
-                ActionStep::AssertText { text } => {
-                    let needle = json!(text).to_string();
-                    let expr = format!("(document.body?.innerText || '').includes({needle})");
-                    let res = send_cmd(
-                        "Runtime.evaluate",
-                        json!({ "expression": expr, "returnByValue": true }),
-                        Some(&session_id),
-                    )
-                    .await?;
-                    let found = res
-                        .get("result")
-                        .and_then(|r| r.get("value"))
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false);
-                    if !found {
-                        let _ = send_cmd(
-                            "Target.disposeBrowserContext",
-                            json!({ "browserContextId": browser_context_id }),
-                            None,
+            for step in recipe {
+                match step {
+                    ActionStep::WaitMs { ms } => {
+                        tokio::time::sleep(Duration::from_millis(*ms)).await;
+                    }
+                    ActionStep::ScrollY { pixels } => {
+                        let expr = format!("window.scrollBy(0, {pixels})");
+                        send_cmd(
+                            "Runtime.evaluate",
+                            json!({ "expression": expr }),
+                            Some(&session_id),
                         )
-                        .await;
-                        return Err(TabloomError::Cdp(format!(
-                            "assertion failed: text '{text}' not found"
-                        )));
+                        .await?;
+                    }
+                    ActionStep::ClickSelector { selector } => {
+                        let sel = json!(selector).to_string();
+                        let expr = format!("document.querySelector({sel})?.click()");
+                        send_cmd(
+                            "Runtime.evaluate",
+                            json!({ "expression": expr }),
+                            Some(&session_id),
+                        )
+                        .await?;
+                    }
+                    ActionStep::AssertText { text } => {
+                        let needle = json!(text).to_string();
+                        let expr = format!("(document.body?.innerText || '').includes({needle})");
+                        let res = send_cmd(
+                            "Runtime.evaluate",
+                            json!({ "expression": expr, "returnByValue": true }),
+                            Some(&session_id),
+                        )
+                        .await?;
+                        let found = res
+                            .get("result")
+                            .and_then(|r| r.get("value"))
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        if !found {
+                            return Err(TabloomError::Cdp(format!(
+                                "assertion failed: text '{text}' not found"
+                            )));
+                        }
                     }
                 }
             }
+            Ok(())
         }
+        .await;
 
         let _ = send_cmd(
             "Target.disposeBrowserContext",
@@ -217,7 +216,7 @@ impl CdpClient {
         )
         .await;
         let _ = ws.close(None).await;
-        Ok(())
+        cycle_result
     }
 }
 
