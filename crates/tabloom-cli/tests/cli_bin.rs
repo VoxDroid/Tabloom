@@ -3,6 +3,10 @@ use std::net::TcpListener;
 use std::process::{Command, Stdio};
 use std::thread;
 
+use tabloom_core::{
+    AppSettings, EngineMode, JobProfile, ProxyPoolConfig, ProxyRotation, TimingConfig,
+};
+
 #[test]
 fn test_cli_binary_success_help_version_and_error_exit_codes() {
     let bin = env!("CARGO_BIN_EXE_tabloom-cli");
@@ -14,7 +18,7 @@ fn test_cli_binary_success_help_version_and_error_exit_codes() {
 
     let help = Command::new(bin).arg("--help").output().unwrap();
     assert!(help.status.success());
-    assert!(String::from_utf8_lossy(&help.stdout).contains("Tabloom v2 Headless CLI"));
+    assert!(String::from_utf8_lossy(&help.stdout).contains("Tabloom v2 CLI"));
 
     let ver = Command::new(bin).arg("--version").output().unwrap();
     assert!(ver.status.success());
@@ -121,41 +125,61 @@ fn test_cli_binary_normal_run_and_run_profile_redaction() {
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("\"completed_cycles\": 1"));
 
-    // Test run-profile with valid local profile
+    // Test run-profile with valid local AppSettings profile
     let tmp_dir = std::env::temp_dir();
     let ok_profile = tmp_dir.join(format!("tabloom_cli_ok_{}.json", std::process::id()));
-    let profile_json = format!(
-        r#"{{
-            "id": "cli-test",
-            "name": "CLI Test",
-            "urls": ["http://{addr}/"],
-            "engine_mode": "http_turbo",
-            "concurrency": 1,
-            "iterations": 1,
-            "timing": {{ "interval_ms": 0, "jitter_ms": 0, "timeout_ms": 2000 }}
-        }}"#
-    );
-    std::fs::write(&ok_profile, profile_json).unwrap();
+    let ok_settings = AppSettings {
+        active_profile_id: "cli-test".to_string(),
+        profiles: vec![JobProfile {
+            id: "cli-test".to_string(),
+            name: "CLI Test".to_string(),
+            urls: vec![format!("http://{addr}/")],
+            engine_mode: EngineMode::HttpTurbo,
+            concurrency: 1,
+            iterations: 1,
+            timing: TimingConfig {
+                interval_ms: 0,
+                jitter_ms: 0,
+                timeout_ms: 2000,
+            },
+            ..JobProfile::default()
+        }],
+        ..AppSettings::default()
+    };
+    std::fs::write(&ok_profile, ok_settings.to_pretty_json().unwrap()).unwrap();
     let prof_out = Command::new(bin)
         .args(["run-profile", ok_profile.to_str().unwrap()])
         .output()
         .unwrap();
     let _ = std::fs::remove_file(&ok_profile);
-    assert!(prof_out.status.success());
+    assert!(
+        prof_out.status.success(),
+        "run-profile failed: {}",
+        String::from_utf8_lossy(&prof_out.stderr)
+    );
     assert!(String::from_utf8_lossy(&prof_out.stdout).contains("\"completed_cycles\": 1"));
 
     // Test run-profile with invalid proxy containing secret credentials -> must be redacted
     let bad_profile = tmp_dir.join(format!("tabloom_cli_bad_{}.json", std::process::id()));
-    let bad_json = r#"{
-        "id": "bad-proxy",
-        "name": "Bad Proxy",
-        "urls": ["https://example.com"],
-        "engine_mode": "http_turbo",
-        "concurrency": 1,
-        "iterations": 1,
-        "proxy_pool": { "enabled": true, "rotation": "round_robin", "proxies": ["ftp://alice:SuperSecret99@badproxy:8080"] }
-    }"#;
-    std::fs::write(&bad_profile, bad_json).unwrap();
+    let bad_settings = AppSettings {
+        active_profile_id: "bad-proxy".to_string(),
+        profiles: vec![JobProfile {
+            id: "bad-proxy".to_string(),
+            name: "Bad Proxy".to_string(),
+            urls: vec!["https://example.com".to_string()],
+            engine_mode: EngineMode::HttpTurbo,
+            concurrency: 1,
+            iterations: 1,
+            proxy_pool: ProxyPoolConfig {
+                enabled: true,
+                rotation: ProxyRotation::RoundRobin,
+                proxies: vec!["ftp://alice:SuperSecret99@badproxy:8080".to_string()],
+            },
+            ..JobProfile::default()
+        }],
+        ..AppSettings::default()
+    };
+    std::fs::write(&bad_profile, bad_settings.to_pretty_json().unwrap()).unwrap();
     let bad_out = Command::new(bin)
         .args(["run-profile", bad_profile.to_str().unwrap()])
         .output()
