@@ -2,11 +2,11 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use tabloom_core::config::MAX_SETTINGS_JSON_BYTES;
 use tabloom_core::{
     capabilities_for, detect_platform, evaluate_guardrails, validate_engine_for_platform,
     AppSettings, EngineSnapshot, GuardrailConfig, JobProfile, LogEntry, LogLevel,
     PlatformCapabilities, SystemMetrics, TabloomEngine, TelemetryCollector, ThrottleDecision,
-    MAX_SETTINGS_JSON_BYTES,
 };
 use tauri::{Manager, RunEvent, State};
 
@@ -58,6 +58,7 @@ pub(crate) fn persist_settings_to_path(
     Ok(())
 }
 
+#[cfg(test)]
 pub(crate) fn save_settings_sync(state: &AppState, settings: AppSettings) -> Result<(), String> {
     settings.validate().map_err(|e| e.to_string())?;
     let path = state
@@ -70,6 +71,7 @@ pub(crate) fn save_settings_sync(state: &AppState, settings: AppSettings) -> Res
     Ok(())
 }
 
+#[cfg(test)]
 pub(crate) fn import_settings_sync(
     state: &AppState,
     raw: &str,
@@ -96,6 +98,7 @@ pub(crate) fn import_settings_sync(
     Ok(parsed)
 }
 
+#[cfg(test)]
 pub(crate) fn export_settings_sync(state: &AppState) -> Result<String, String> {
     let settings = state
         .settings
@@ -272,7 +275,10 @@ pub fn run() {
                 let loaded = load_settings_from_path(&path);
                 let state = app.state::<AppState>();
                 *state.settings.lock().unwrap_or_else(|e| e.into_inner()) = loaded;
-                *state.settings_path.lock().unwrap_or_else(|e| e.into_inner()) = Some(path);
+                *state
+                    .settings_path
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Some(path);
             }
             Ok(())
         })
