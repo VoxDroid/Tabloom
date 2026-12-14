@@ -1473,20 +1473,26 @@ async fn test_round2_redaction_validation_and_lifecycle_hardening() {
     assert!(cleaned.contains("***@127.0.0.1:1080"));
 
     // 4. JobProfile::validate rejects out-of-bounds recipe steps & extra_args
-    let mut bad_wait = JobProfile::default();
-    bad_wait.recipe = vec![ActionStep::WaitMs { ms: 999_999 }];
+    let bad_wait = JobProfile {
+        recipe: vec![ActionStep::WaitMs { ms: 999_999 }],
+        ..Default::default()
+    };
     assert!(bad_wait.validate().is_err());
 
-    let mut bad_sel = JobProfile::default();
-    bad_sel.recipe = vec![ActionStep::ClickSelector {
-        selector: "  ".into(),
-    }];
+    let bad_sel = JobProfile {
+        recipe: vec![ActionStep::ClickSelector {
+            selector: "  ".into(),
+        }],
+        ..Default::default()
+    };
     assert!(bad_sel.validate().is_err());
 
-    let mut bad_assert = JobProfile::default();
-    bad_assert.recipe = vec![ActionStep::AssertText {
-        text: "bad\ntext".into(),
-    }];
+    let bad_assert = JobProfile {
+        recipe: vec![ActionStep::AssertText {
+            text: "bad\ntext".into(),
+        }],
+        ..Default::default()
+    };
     assert!(bad_assert.validate().is_err());
 
     let mut bad_extra = JobProfile::default();
