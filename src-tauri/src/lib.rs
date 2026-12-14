@@ -336,8 +336,10 @@ mod tests {
         let state = AppState::default();
         *state.settings_path.lock().unwrap() = Some(path.clone());
 
-        let mut settings = AppSettings::default();
-        settings.font_size = 15;
+        let settings = AppSettings {
+            font_size: 15,
+            ..Default::default()
+        };
         save_settings_sync(&state, settings.clone()).expect("save valid settings");
         assert!(path.exists());
 
