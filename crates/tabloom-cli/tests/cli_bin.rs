@@ -146,7 +146,7 @@ fn test_cli_binary_normal_run_and_run_profile_redaction() {
         }],
         ..AppSettings::default()
     };
-    std::fs::write(&ok_profile, ok_settings.to_pretty_json().unwrap()).unwrap();
+    std::fs::write(&ok_profile, ok_settings.to_json().unwrap()).unwrap();
     let prof_out = Command::new(bin)
         .args(["run-profile", ok_profile.to_str().unwrap()])
         .output()
@@ -179,7 +179,7 @@ fn test_cli_binary_normal_run_and_run_profile_redaction() {
         }],
         ..AppSettings::default()
     };
-    std::fs::write(&bad_profile, bad_settings.to_pretty_json().unwrap()).unwrap();
+    std::fs::write(&bad_profile, bad_settings.to_json().unwrap()).unwrap();
     let bad_out = Command::new(bin)
         .args(["run-profile", bad_profile.to_str().unwrap()])
         .output()
