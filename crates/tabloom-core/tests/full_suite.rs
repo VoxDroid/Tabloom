@@ -962,3 +962,96 @@ async fn test_cdp_clean_socket_close_and_engine_bad_proxy_and_mid_request_stop()
     engine.stop().await.unwrap();
     assert_eq!(engine.snapshot().workers[0].status, WorkerStatus::Stopped);
 }
+
+#[tokio::test]
+async fn test_500_concurrent_http_turbo_workers_stress() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 1024];
+                while matches!(sock.read(&mut buf).await, Ok(n) if n > 0) {
+                    if sock
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok",
+                        )
+                        .await
+                        .is_err()
+                    {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+
+    let engine = TabloomEngine::new(512);
+    let prof = JobProfile {
+        urls: vec![format!("http://{addr}/")],
+        concurrency: 500,
+        iterations: 2,
+        engine_mode: EngineMode::HttpTurbo,
+        timing: TimingConfig {
+            interval_ms: 0,
+            jitter_ms: 0,
+            timeout_ms: 5_000,
+        },
+        ..Default::default()
+    };
+    engine.start(prof).unwrap();
+    engine.wait_for_completion().await;
+    let snap = engine.snapshot();
+    assert_eq!(snap.total_workers, 500);
+    assert_eq!(snap.completed_cycles, 1_000);
+    assert_eq!(snap.total_errors, 0);
+    srv.abort();
+}
+
+#[tokio::test]
+async fn test_start_bad_proxy_and_stagger_stop() {
+    let engine = TabloomEngine::new(32);
+    let bad_prof = JobProfile {
+        proxy_pool: ProxyPoolConfig {
+            enabled: true,
+            proxies: vec!["ftp://invalid.proxy:8080".into()],
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    assert!(engine.start(bad_prof).is_err());
+
+    // Stalled TCP server with 40 workers (>32) exercises both launch stagger stop and mid-request stop
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+    let stall = tokio::spawn(async move {
+        let (_s, _) = listener.accept().await.unwrap();
+        let _ = done_rx.await;
+    });
+
+    let stall_prof = JobProfile {
+        urls: vec![format!("http://{addr}/")],
+        concurrency: 40,
+        iterations: 0,
+        engine_mode: EngineMode::HttpTurbo,
+        timing: TimingConfig {
+            interval_ms: 0,
+            jitter_ms: 0,
+            timeout_ms: 5_000,
+        },
+        ..Default::default()
+    };
+    engine.start(stall_prof).unwrap();
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    engine.stop().await.unwrap();
+    assert_eq!(engine.snapshot().workers[0].status, WorkerStatus::Stopped);
+    let _ = done_tx.send(());
+    stall.await.unwrap();
+}
