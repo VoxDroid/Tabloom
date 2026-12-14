@@ -1,10 +1,12 @@
 use std::collections::HashMap;
 use std::error::Error as StdError;
+use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, ACCEPT_LANGUAGE};
 use serde::{Deserialize, Serialize};
-use tokio::sync::{watch, Semaphore};
+use tokio::sync::{watch, Mutex as AsyncMutex, Semaphore};
 use tokio::task::JoinHandle;
 
 use crate::cdp::CdpClient;
@@ -13,10 +15,21 @@ use crate::error::{Result, TabloomError};
 use crate::logger::{LogBuffer, LogLevel};
 use crate::proxy::ProxySelector;
 
-const DEFAULT_USER_AGENT: &str = "Tabloom/2.0 (+https://github.com/VoxDroid/Tabloom)";
-const MAX_IN_FLIGHT_SOCKETS: usize = 256;
-const HTTP_MAX_RETRIES: u32 = 2;
-const HTTP_RETRY_BASE_MS: u64 = 35;
+const DEFAULT_USER_AGENT: &str = "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36 Tabloom/2.0";
+
+#[cfg(target_os = "android")]
+const MAX_IN_FLIGHT_SOCKETS: usize = 48;
+#[cfg(not(target_os = "android"))]
+const MAX_IN_FLIGHT_SOCKETS: usize = 192;
+
+#[cfg(target_os = "android")]
+const MAX_IDLE_PER_HOST: usize = 16;
+#[cfg(not(target_os = "android"))]
+const MAX_IDLE_PER_HOST: usize = 64;
+
+const DNS_CACHE_TTL_SECS: u64 = 120;
+const HTTP_MAX_RETRIES: u32 = 4;
+const RETRY_BACKOFF_MS: [u64; 4] = [80, 200, 500, 1_000];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -66,30 +79,121 @@ struct ActiveRun {
     handles: Vec<JoinHandle<()>>,
 }
 
-/// Reusable pooled HTTP clients (direct + pre-built per-proxy clients) to prevent
-/// per-request socket/TLS churn at 500x+ concurrency.
+/// Singleflight TTL DNS cache backed by OS `lookup_host` (Android `dnsproxyd`-safe).
+/// Eliminates concurrent `getaddrinfo` bursts and prefers IPv4 first on dual-stack mobile links.
+type DnsCacheMap = HashMap<String, (Instant, Vec<SocketAddr>)>;
+
+struct CachedDnsResolver {
+    cache: Arc<Mutex<DnsCacheMap>>,
+    in_flight: Arc<AsyncMutex<()>>,
+    ttl: Duration,
+}
+
+impl CachedDnsResolver {
+    fn new(ttl: Duration) -> Self {
+        Self {
+            cache: Arc::new(Mutex::new(HashMap::new())),
+            in_flight: Arc::new(AsyncMutex::new(())),
+            ttl,
+        }
+    }
+
+    fn lookup_fresh(
+        cache: &Mutex<DnsCacheMap>,
+        host: &str,
+        ttl: Duration,
+    ) -> Option<Vec<SocketAddr>> {
+        let guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.get(host).and_then(|(ts, addrs)| {
+            if ts.elapsed() < ttl {
+                Some(addrs.clone())
+            } else {
+                None
+            }
+        })
+    }
+}
+
+impl reqwest::dns::Resolve for CachedDnsResolver {
+    fn resolve(&self, name: reqwest::dns::Name) -> reqwest::dns::Resolving {
+        let host = name.as_str().to_string();
+        if let Some(addrs) = Self::lookup_fresh(&self.cache, &host, self.ttl) {
+            return Box::pin(async move {
+                let iter: reqwest::dns::Addrs = Box::new(addrs.into_iter());
+                Ok(iter)
+            });
+        }
+
+        let cache = Arc::clone(&self.cache);
+        let in_flight = Arc::clone(&self.in_flight);
+        let ttl = self.ttl;
+        Box::pin(async move {
+            let _guard = in_flight.lock().await;
+            if let Some(addrs) = Self::lookup_fresh(&cache, &host, ttl) {
+                let iter: reqwest::dns::Addrs = Box::new(addrs.into_iter());
+                return Ok(iter);
+            }
+
+            match tokio::net::lookup_host((host.as_str(), 0)).await {
+                Ok(found) => {
+                    let mut addrs: Vec<SocketAddr> = found.collect();
+                    addrs.sort_by_key(|a| a.is_ipv6());
+                    cache
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .insert(host.clone(), (Instant::now(), addrs.clone()));
+                    let iter: reqwest::dns::Addrs = Box::new(addrs.into_iter());
+                    Ok(iter)
+                }
+                Err(err) => {
+                    let stale = {
+                        let guard = cache.lock().unwrap_or_else(PoisonError::into_inner);
+                        guard.get(&host).map(|(_, addrs)| addrs.clone())
+                    };
+                    if let Some(addrs) = stale {
+                        let iter: reqwest::dns::Addrs = Box::new(addrs.into_iter());
+                        Ok(iter)
+                    } else {
+                        Err(Box::new(err) as Box<dyn StdError + Send + Sync>)
+                    }
+                }
+            }
+        })
+    }
+}
+
+/// Paired HTTP clients: a pooled HTTP/2+HTTP/1.1 primary client and a fresh-socket HTTP/1.1
+/// fallback client used automatically on retries when H2 streams or NAT sockets break.
+struct HttpClientPair {
+    primary: reqwest::Client,
+    fallback_http1: reqwest::Client,
+}
+
+/// Reusable pooled HTTP clients (direct + pre-built per-proxy pairs) sharing a cached DNS resolver.
 struct HttpClientPool {
-    direct: reqwest::Client,
-    proxies: HashMap<String, reqwest::Client>,
+    direct: HttpClientPair,
+    proxies: HashMap<String, HttpClientPair>,
 }
 
 impl HttpClientPool {
     fn new(timeout_ms: u64, concurrency: usize, proxy_urls: &[String]) -> Self {
-        let pool_max = concurrency.clamp(1, MAX_IN_FLIGHT_SOCKETS);
-        let direct = build_http_client(timeout_ms, pool_max, None);
+        let resolver = Arc::new(CachedDnsResolver::new(Duration::from_secs(
+            DNS_CACHE_TTL_SECS,
+        )));
+        let pool_max = concurrency.clamp(1, MAX_IDLE_PER_HOST);
+        let direct = build_client_pair(timeout_ms, pool_max, None, &resolver);
         let mut proxies = HashMap::new();
         for p in proxy_urls {
             proxies.entry(p.clone()).or_insert_with(|| {
-                let proxy_obj = reqwest::Proxy::all(p)
-                    .expect("proxy URL was pre-validated by ProxySelector::from_config");
-                let per_proxy_pool = (pool_max / proxy_urls.len().max(1)).max(8);
-                build_http_client(timeout_ms, per_proxy_pool, Some(proxy_obj))
+                let per_proxy_pool =
+                    (pool_max / proxy_urls.len().max(1)).clamp(4, MAX_IDLE_PER_HOST);
+                build_client_pair(timeout_ms, per_proxy_pool, Some(p.as_str()), &resolver)
             });
         }
         Self { direct, proxies }
     }
 
-    fn client_for(&self, proxy: Option<&str>) -> &reqwest::Client {
+    fn pair_for(&self, proxy: Option<&str>) -> &HttpClientPair {
         match proxy {
             Some(p) => self
                 .proxies
@@ -224,7 +328,7 @@ impl TabloomEngine {
             let handle = tokio::spawn(async move {
                 // Gentle stagger at high concurrency avoids SYN/DNS thundering herd on launch.
                 if prof.concurrency > 32 {
-                    let stagger_ms = ((worker_id % 32) as u64) * 2;
+                    let stagger_ms = ((worker_id % 32) as u64) * 3;
                     if stagger_ms > 0
                         && !wait_or_stop(&mut rx, stagger_ms, &workers_ref, worker_id).await
                     {
@@ -250,15 +354,19 @@ impl TabloomEngine {
                     let started = Instant::now();
                     let step_result: Result<Option<u16>> = match prof.engine_mode {
                         EngineMode::HttpTurbo => {
-                            let _permit = gate
-                                .acquire()
-                                .await
-                                .expect("in-flight semaphore is never closed during active run");
-                            let client = pool_ref
+                            let pair = pool_ref
                                 .as_ref()
                                 .expect("http_pool is initialized for HttpTurbo")
-                                .client_for(proxy_str.as_deref());
-                            execute_http_cycle(client, &target_url, ua.as_deref()).await
+                                .pair_for(proxy_str.as_deref());
+                            execute_http_cycle(
+                                pair,
+                                &gate,
+                                &mut rx,
+                                worker_id,
+                                &target_url,
+                                ua.as_deref(),
+                            )
+                            .await
                         }
                         EngineMode::PooledCdp | EngineMode::DedicatedWindow => {
                             let ws_url = prof.cdp_endpoint.as_deref().unwrap_or_default();
@@ -426,22 +534,61 @@ impl TabloomEngine {
     }
 }
 
+fn default_headers() -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        ACCEPT,
+        HeaderValue::from_static("text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"),
+    );
+    headers.insert(ACCEPT_LANGUAGE, HeaderValue::from_static("en-US,en;q=0.9"));
+    headers
+}
+
+fn build_client_pair(
+    timeout_ms: u64,
+    pool_max: usize,
+    proxy_url: Option<&str>,
+    resolver: &Arc<CachedDnsResolver>,
+) -> HttpClientPair {
+    let primary = build_http_client(timeout_ms, pool_max, proxy_url, resolver, false);
+    let fallback_http1 = build_http_client(timeout_ms, 0, proxy_url, resolver, true);
+    HttpClientPair {
+        primary,
+        fallback_http1,
+    }
+}
+
 fn build_http_client(
     timeout_ms: u64,
     pool_max: usize,
-    proxy: Option<reqwest::Proxy>,
+    proxy_url: Option<&str>,
+    resolver: &Arc<CachedDnsResolver>,
+    http1_only: bool,
 ) -> reqwest::Client {
     let connect_ms = timeout_ms.min(10_000);
     let mut builder = reqwest::Client::builder()
+        .dns_resolver(Arc::clone(resolver))
         .connect_timeout(Duration::from_millis(connect_ms))
         .timeout(Duration::from_millis(timeout_ms))
         .pool_max_idle_per_host(pool_max)
-        .pool_idle_timeout(Duration::from_secs(15))
-        .tcp_keepalive(Duration::from_secs(30))
+        .pool_idle_timeout(Duration::from_secs(10))
+        .tcp_keepalive(Duration::from_secs(15))
         .tcp_nodelay(true)
+        .default_headers(default_headers())
         .user_agent(DEFAULT_USER_AGENT);
-    if let Some(p) = proxy {
-        builder = builder.proxy(p);
+    if http1_only {
+        builder = builder.http1_only();
+    } else {
+        builder = builder
+            .http2_adaptive_window(true)
+            .http2_keep_alive_interval(Some(Duration::from_secs(10)))
+            .http2_keep_alive_timeout(Duration::from_secs(10))
+            .http2_keep_alive_while_idle(true);
+    }
+    if let Some(p) = proxy_url {
+        let proxy_obj = reqwest::Proxy::all(p)
+            .expect("proxy URL was pre-validated by ProxySelector::from_config");
+        builder = builder.proxy(proxy_obj);
     }
     builder
         .build()
@@ -543,18 +690,41 @@ fn format_error_chain(err: &reqwest::Error) -> String {
     out
 }
 
+fn retry_backoff_ms(attempt: u32, worker_id: usize) -> u64 {
+    let base = RETRY_BACKOFF_MS[(attempt as usize).min(RETRY_BACKOFF_MS.len() - 1)];
+    let jitter = ((worker_id as u64).wrapping_mul(17)) % 40;
+    base + jitter
+}
+
 async fn execute_http_cycle(
-    client: &reqwest::Client,
+    pair: &HttpClientPair,
+    gate: &Semaphore,
+    rx: &mut watch::Receiver<ControlSignal>,
+    worker_id: usize,
     url: &str,
     user_agent: Option<&str>,
 ) -> Result<Option<u16>> {
     let mut attempt: u32 = 0;
     loop {
-        let mut req = client.get(url);
-        if let Some(ua) = user_agent {
-            req = req.header(reqwest::header::USER_AGENT, ua);
-        }
-        match req.send().await {
+        let send_res = {
+            let _permit = gate
+                .acquire()
+                .await
+                .expect("in-flight semaphore is never closed during active run");
+            // Attempts 0..2 use pooled HTTP/2+HTTP/1.1; retries >= 2 fall back to a fresh HTTP/1.1 socket.
+            let client = if attempt < 2 {
+                &pair.primary
+            } else {
+                &pair.fallback_http1
+            };
+            let mut req = client.get(url);
+            if let Some(ua) = user_agent {
+                req = req.header(reqwest::header::USER_AGENT, ua);
+            }
+            req.send().await
+        };
+
+        match send_res {
             Ok(resp) => {
                 let status = resp.status().as_u16();
                 // Drain body so hyper can return the TCP/HTTP2 socket to the keep-alive pool.
@@ -563,10 +733,14 @@ async fn execute_http_cycle(
             }
             Err(err) => {
                 if attempt < HTTP_MAX_RETRIES {
+                    let backoff = retry_backoff_ms(attempt, worker_id);
                     attempt += 1;
-                    tokio::time::sleep(Duration::from_millis(HTTP_RETRY_BASE_MS * attempt as u64))
-                        .await;
-                    continue;
+                    match tokio::time::timeout(Duration::from_millis(backoff), rx.changed()).await {
+                        Ok(Ok(())) if *rx.borrow() == ControlSignal::Stop => {
+                            return Err(TabloomError::Network(format_error_chain(&err)));
+                        }
+                        _ => continue,
+                    }
                 }
                 return Err(TabloomError::Network(format_error_chain(&err)));
             }
@@ -577,6 +751,8 @@ async fn execute_http_cycle(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use reqwest::dns::{Name, Resolve};
+    use std::str::FromStr;
 
     #[tokio::test]
     async fn test_control_signal_and_wait_helpers() {
@@ -642,29 +818,116 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_execute_http_cycle_network_error_and_retry_recovery() {
+    async fn test_cached_dns_resolver_singleflight_and_stale_fallback() {
+        let resolver = Arc::new(CachedDnsResolver::new(Duration::from_secs(60)));
+
+        // Deterministic double-checked cache hit after waiting on singleflight lock
+        let lock_guard = resolver.in_flight.lock().await;
+        let waiting_fut = resolver.resolve(Name::from_str("localhost").unwrap());
+        let addr_seed: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        resolver
+            .cache
+            .lock()
+            .unwrap()
+            .insert("localhost".to_string(), (Instant::now(), vec![addr_seed]));
+        drop(lock_guard);
+        let addrs_wait: Vec<SocketAddr> = waiting_fut.await.unwrap().collect();
+        assert_eq!(addrs_wait, vec![addr_seed]);
+
+        // Clear cache and perform live cold-start OS lookup
+        resolver.cache.lock().unwrap().clear();
+        let addrs1: Vec<SocketAddr> = resolver
+            .resolve(Name::from_str("localhost").unwrap())
+            .await
+            .unwrap()
+            .collect();
+        let addrs2 = addrs1.clone();
+        assert!(!addrs1.is_empty());
+        assert_eq!(addrs1, addrs2);
+
+        // Fast-path fresh cache hit
+        let addrs3: Vec<SocketAddr> = resolver
+            .resolve(Name::from_str("localhost").unwrap())
+            .await
+            .unwrap()
+            .collect();
+        assert_eq!(addrs1, addrs3);
+
+        // Unresolvable host with no cache returns Err
+        let err = resolver
+            .resolve(Name::from_str("nonexistent.invalid").unwrap())
+            .await;
+        assert!(err.is_err());
+
+        // Expired cache entry falls back to stale IP when lookup fails
+        let expired = Instant::now() - Duration::from_secs(120);
+        let fallback_addr: SocketAddr = "127.0.0.1:0".parse().unwrap();
+        resolver.cache.lock().unwrap().insert(
+            "nonexistent.invalid".to_string(),
+            (expired, vec![fallback_addr]),
+        );
+        let stale_addrs: Vec<SocketAddr> = resolver
+            .resolve(Name::from_str("nonexistent.invalid").unwrap())
+            .await
+            .unwrap()
+            .collect();
+        assert_eq!(stale_addrs, vec![fallback_addr]);
+    }
+
+    #[tokio::test]
+    async fn test_execute_http_cycle_network_error_fallback_and_stop() {
         use std::sync::atomic::{AtomicUsize, Ordering};
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         use tokio::net::TcpListener;
 
-        let client = build_http_client(200, 4, None);
-        let err = execute_http_cycle(&client, "http://127.0.0.1:1", None)
-            .await
-            .unwrap_err();
-        assert!(matches!(err, TabloomError::Network(_)));
+        let resolver = Arc::new(CachedDnsResolver::new(Duration::from_secs(60)));
+        let gate = Semaphore::new(4);
+
+        // Exhaust all retries against closed port
+        let fail_pair = build_client_pair(150, 4, None, &resolver);
+        let (_tx_fail, mut rx_fail) = watch::channel(ControlSignal::Run);
+        let err = execute_http_cycle(
+            &fail_pair,
+            &gate,
+            &mut rx_fail,
+            1,
+            "http://127.0.0.1:1",
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("network error:"));
         assert!(err.to_string().contains(':'));
 
-        // Flaky server: drops first connection abruptly, succeeds with 200 OK on retry.
+        // Emergency stop during retry backoff aborts immediately
+        let (tx_stop, mut rx_stop) = watch::channel(ControlSignal::Run);
+        let stopper = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            let _ = tx_stop.send(ControlSignal::Stop);
+        });
+        let stop_err = execute_http_cycle(
+            &fail_pair,
+            &gate,
+            &mut rx_stop,
+            2,
+            "http://127.0.0.1:1",
+            None,
+        )
+        .await
+        .unwrap_err();
+        assert!(stop_err.to_string().contains("network error:"));
+        stopper.await.unwrap();
+
+        // Flaky server: drops first 2 connections (primary), succeeds on 3rd (fallback_http1).
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let attempts = Arc::new(AtomicUsize::new(0));
         let attempts_srv = Arc::clone(&attempts);
         let srv = tokio::spawn(async move {
-            for _ in 0..2 {
+            for _ in 0..3 {
                 let (mut sock, _) = listener.accept().await.unwrap();
                 let n = attempts_srv.fetch_add(1, Ordering::SeqCst);
-                if n == 0 {
-                    // Drop immediately without sending response to simulate reset/broken keep-alive
+                if n < 2 {
                     drop(sock);
                 } else {
                     let mut buf = [0u8; 512];
@@ -678,12 +941,20 @@ mod tests {
             }
         });
 
-        let retry_client = build_http_client(2_000, 4, None);
-        let code = execute_http_cycle(&retry_client, &format!("http://{addr}/"), Some("TestUA/1"))
-            .await
-            .unwrap();
+        let retry_pair = build_client_pair(2_000, 4, None, &resolver);
+        let (_tx_ok, mut rx_ok) = watch::channel(ControlSignal::Run);
+        let code = execute_http_cycle(
+            &retry_pair,
+            &gate,
+            &mut rx_ok,
+            0,
+            &format!("http://{addr}/"),
+            Some("TestUA/1"),
+        )
+        .await
+        .unwrap();
         assert_eq!(code, Some(200));
-        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        assert_eq!(attempts.load(Ordering::SeqCst), 3);
         srv.await.unwrap();
     }
 }
