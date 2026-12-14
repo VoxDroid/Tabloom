@@ -359,7 +359,7 @@ mod tests {
         assert!(import_settings_sync(&state, &huge, false).is_err());
 
         // Legacy v1 import works and persists
-        let legacy = r#"{"theme_index": 4, "language_index": 1, "urls": ["https://example.com"]}"#;
+        let legacy = r#"{"theme": 4, "language": 1, "url": "https://example.com"}"#;
         let migrated = import_settings_sync(&state, legacy, true).expect("legacy migrate");
         assert_eq!(migrated.theme, tabloom_core::ThemeId::SoftPink);
         assert_eq!(migrated.language, tabloom_core::Language::Ja);
