@@ -1,3 +1,4 @@
+use std::fmt;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use url::Url;
 
@@ -7,29 +8,76 @@ use crate::error::{Result, TabloomError};
 /// Redact any embedded `user:pass@` credentials from a URL or proxy string before logging or display.
 pub fn redact_url_credentials(raw: &str) -> String {
     let trimmed = raw.trim();
-    if let Ok(mut parsed) = Url::parse(trimmed) {
-        if !parsed.username().is_empty() || parsed.password().is_some() {
-            let _ = parsed.set_username("***");
-            let _ = parsed.set_password(None);
-            return parsed.to_string();
+    if let Some((scheme, after_scheme)) = trimmed.split_once("://") {
+        if let Ok(mut parsed) = Url::parse(trimmed) {
+            if !parsed.username().is_empty() || parsed.password().is_some() {
+                let _ = parsed.set_username("***");
+                let _ = parsed.set_password(None);
+                return parsed.to_string();
+            }
+            return trimmed.to_string();
+        }
+        let auth_end = after_scheme
+            .find(['/', '?', '#'])
+            .unwrap_or(after_scheme.len());
+        let (authority, suffix) = after_scheme.split_at(auth_end);
+        if let Some((_, host)) = authority.rsplit_once('@') {
+            return format!("{scheme}://***@{host}{suffix}");
         }
         return trimmed.to_string();
     }
-    if let Some((scheme_and_creds, rest)) = trimmed.split_once('@') {
-        if let Some((scheme, _creds)) = scheme_and_creds.split_once("://") {
-            return format!("{scheme}://***@{rest}");
-        }
+    if let Some((_, rest)) = trimmed.rsplit_once('@') {
         return format!("***@{rest}");
     }
     trimmed.to_string()
 }
 
+/// Redact credentials from any embedded `scheme://user:pass@host` URLs inside an arbitrary text or error message.
+pub fn redact_urls_in_text(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(scheme_pos) = rest.find("://") {
+        let before = &rest[..scheme_pos];
+        let scheme_start = before
+            .char_indices()
+            .rev()
+            .find(|(_, c)| !(c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')))
+            .map_or(0, |(idx, c)| idx + c.len_utf8());
+        out.push_str(&rest[..scheme_start]);
+        let after_scheme = &rest[scheme_start..];
+        let token_end = after_scheme
+            .find(|c: char| {
+                c.is_whitespace() || matches!(c, ')' | ']' | '}' | '"' | '\'' | ',' | ';')
+            })
+            .unwrap_or(after_scheme.len());
+        let token = &after_scheme[..token_end];
+        out.push_str(&redact_url_credentials(token));
+        rest = &after_scheme[token_end..];
+    }
+    out.push_str(rest);
+    out
+}
+
 /// Validates and selects proxies across concurrent workers.
-#[derive(Debug)]
 pub struct ProxySelector {
     rotation: ProxyRotation,
     proxies: Vec<String>,
     cursor: AtomicUsize,
+}
+
+impl fmt::Debug for ProxySelector {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let redacted: Vec<String> = self
+            .proxies
+            .iter()
+            .map(|p| redact_url_credentials(p))
+            .collect();
+        f.debug_struct("ProxySelector")
+            .field("rotation", &self.rotation)
+            .field("proxies", &redacted)
+            .field("cursor", &self.cursor.load(Ordering::Relaxed))
+            .finish()
+    }
 }
 
 impl ProxySelector {

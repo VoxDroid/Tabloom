@@ -102,10 +102,10 @@ describe("Tabloom v2 TypeScript Core & Studio Assets (100% Coverage)", () => {
 
     const migrated = await api.importSettingsJson(
       JSON.stringify({
-        theme_index: 3,
-        language_index: 2,
-        urls: ["https://example.org", ""],
-        concurrency: 25,
+        theme: 3,
+        language: 2,
+        url: "https://example.org",
+        instances: 25,
       }),
       true,
     );

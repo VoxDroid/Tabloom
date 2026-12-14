@@ -600,4 +600,8 @@ input[type="checkbox"]:focus-visible {
     padding: 6px 8px;
     font-size: 0.72em;
   }
+  .chip {
+    min-height: 44px;
+    padding: 8px 12px;
+  }
 }

@@ -1,7 +1,7 @@
 use std::env;
 use std::fs;
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 
 use tabloom_core::config::MAX_SETTINGS_JSON_BYTES;
@@ -19,7 +19,7 @@ Usage:\n\
 
 pub enum CliOutcome {
     Ok(String),
-    Interrupted(String),
+    Interrupted(String, u8),
 }
 
 fn tabloom_err(err: tabloom_core::TabloomError) -> String {
@@ -51,24 +51,54 @@ fn extract_active_profile(settings: AppSettings) -> Result<JobProfile, String> {
         .ok_or_else(|| "active profile not found".to_string())
 }
 
+#[cfg(unix)]
+async fn wait_for_shutdown_signal() -> u8 {
+    use std::future::Future;
+    use std::pin::pin;
+    use std::task::Poll;
+    use tokio::signal::unix::{signal, SignalKind};
+    let mut sigterm = signal(SignalKind::terminate()).expect("failed to install SIGTERM handler");
+    let mut ctrl_c = pin!(tokio::signal::ctrl_c());
+    std::future::poll_fn(|cx| {
+        if ctrl_c.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(130);
+        }
+        if sigterm.poll_recv(cx).is_ready() {
+            return Poll::Ready(143);
+        }
+        Poll::Pending
+    })
+    .await
+}
+
+#[cfg(not(unix))]
+async fn wait_for_shutdown_signal() -> u8 {
+    let _ = tokio::signal::ctrl_c().await;
+    130
+}
+
 async fn execute_profile(profile: JobProfile) -> Result<CliOutcome, String> {
     validate_profile_for_platform(detect_platform(), &profile)?;
 
     let engine = Arc::new(TabloomEngine::new(1000));
-    engine.start(profile).map_err(tabloom_err)?;
-
-    let interrupted = Arc::new(AtomicBool::new(false));
+    let signal_code = Arc::new(AtomicU8::new(0));
     let sig_engine = Arc::clone(&engine);
-    let sig_flag = Arc::clone(&interrupted);
+    let sig_code = Arc::clone(&signal_code);
     let sig_task = tokio::spawn(async move {
-        let _ = tokio::signal::ctrl_c().await;
-        sig_flag.store(true, Ordering::SeqCst);
+        let code = wait_for_shutdown_signal().await;
+        sig_code.store(code, Ordering::SeqCst);
         let _ = sig_engine.stop().await;
     });
+    tokio::task::yield_now().await;
+
+    if let Err(err) = engine.start(profile) {
+        sig_task.abort();
+        return Err(tabloom_err(err));
+    }
 
     engine.wait_for_completion().await;
-    let was_interrupted = interrupted.load(Ordering::SeqCst);
-    if was_interrupted {
+    let code = signal_code.load(Ordering::SeqCst);
+    if code != 0 {
         let _ = sig_task.await;
     } else {
         sig_task.abort();
@@ -76,8 +106,8 @@ async fn execute_profile(profile: JobProfile) -> Result<CliOutcome, String> {
 
     let snap = engine.snapshot();
     let json = serde_json::to_string_pretty(&snap).unwrap_or_default();
-    if was_interrupted {
-        Ok(CliOutcome::Interrupted(json))
+    if code != 0 {
+        Ok(CliOutcome::Interrupted(json, code))
     } else {
         Ok(CliOutcome::Ok(json))
     }
@@ -203,7 +233,7 @@ pub async fn run_cli_with_outcome(args: &[String]) -> Result<CliOutcome, String>
 
 pub async fn run_cli(args: &[String]) -> Result<String, String> {
     match run_cli_with_outcome(args).await? {
-        CliOutcome::Ok(out) | CliOutcome::Interrupted(out) => Ok(out),
+        CliOutcome::Ok(out) | CliOutcome::Interrupted(out, _) => Ok(out),
     }
 }
 
@@ -215,9 +245,9 @@ async fn main() -> ExitCode {
             println!("{out}");
             ExitCode::SUCCESS
         }
-        Ok(CliOutcome::Interrupted(out)) => {
+        Ok(CliOutcome::Interrupted(out, code)) => {
             println!("{out}");
-            ExitCode::from(130)
+            ExitCode::from(code)
         }
         Err(err) => {
             eprintln!("error: {err}");

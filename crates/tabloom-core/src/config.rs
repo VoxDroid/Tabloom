@@ -431,6 +431,47 @@ impl JobProfile {
                 ));
             }
         }
+        for step in &self.recipe {
+            match step {
+                ActionStep::WaitMs { ms } if *ms > MAX_TIMING_MS => {
+                    return Err(TabloomError::InvalidConfig(format!(
+                        "recipe wait_ms must not exceed {MAX_TIMING_MS}"
+                    )));
+                }
+                ActionStep::ClickSelector { selector }
+                    if selector.trim().is_empty()
+                        || selector.len() > MAX_USER_AGENT_LEN
+                        || has_ascii_control_chars(selector) =>
+                {
+                    return Err(TabloomError::InvalidConfig(
+                        "recipe click_selector must be non-empty, <= 1024 bytes, and free of control characters"
+                            .to_string(),
+                    ));
+                }
+                ActionStep::AssertText { text }
+                    if text.trim().is_empty()
+                        || text.len() > MAX_USER_AGENT_LEN
+                        || has_ascii_control_chars(text) =>
+                {
+                    return Err(TabloomError::InvalidConfig(
+                        "recipe assert_text must be non-empty, <= 1024 bytes, and free of control characters"
+                            .to_string(),
+                    ));
+                }
+                _ => {}
+            }
+        }
+        for arg in &self.browser_flags.extra_args {
+            if arg.trim().is_empty()
+                || arg.len() > MAX_USER_AGENT_LEN
+                || has_ascii_control_chars(arg)
+            {
+                return Err(TabloomError::InvalidConfig(
+                    "browser_flags extra_args must be non-empty, <= 1024 bytes, and free of control characters"
+                        .to_string(),
+                ));
+            }
+        }
         ProxySelector::from_config(&self.proxy_pool)?;
         if matches!(
             self.engine_mode,

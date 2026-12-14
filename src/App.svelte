@@ -68,8 +68,11 @@
   let proxiesDraft = $state("");
   let syncedProfileId = $state("");
 
+  let actionBusy = $state(false);
   let disposed = false;
   let pollSeq = 0;
+  let saveTimer: ReturnType<typeof setTimeout> | null = null;
+  let saveChain: Promise<void> = Promise.resolve();
 
   let dict = $derived(t(settings.language));
   let activeProfile = $derived(
@@ -115,12 +118,33 @@
     }
   });
 
-  async function saveSettingsSafe() {
-    try {
-      await api.saveSettings(settings);
-    } catch (e) {
-      statusBanner = { kind: "error", text: String(e) };
+  function enqueueSave() {
+    saveChain = saveChain.then(async () => {
+      if (disposed) return;
+      try {
+        await api.saveSettings(settings);
+      } catch (e) {
+        if (!disposed) {
+          statusBanner = { kind: "error", text: String(e) };
+        }
+      }
+    });
+    return saveChain;
+  }
+
+  function saveSettingsSafe(debounceMs = 0) {
+    if (saveTimer !== null) {
+      clearTimeout(saveTimer);
+      saveTimer = null;
     }
+    if (debounceMs > 0) {
+      saveTimer = setTimeout(() => {
+        saveTimer = null;
+        void enqueueSave();
+      }, debounceMs);
+      return;
+    }
+    void enqueueSave();
   }
 
   async function refreshState() {
@@ -160,6 +184,7 @@
         if (disposed) return;
         platformCaps = caps;
         settings = loadedSettings;
+        syncedProfileId = "";
         await refreshState();
       } catch (e) {
         if (!disposed) {
@@ -178,28 +203,38 @@
       if (timer !== null) {
         clearInterval(timer);
       }
+      if (saveTimer !== null) {
+        clearTimeout(saveTimer);
+        saveTimer = null;
+      }
     };
   });
 
-  function updateActiveProfile(mutator: (p: JobProfile) => void) {
+  function updateActiveProfile(mutator: (p: JobProfile) => void, debounceMs = 0) {
     const idx = settings.profiles.findIndex((p) => p.id === activeProfile.id);
     if (idx >= 0) {
       mutator(settings.profiles[idx]);
-      void saveSettingsSafe();
+      saveSettingsSafe(debounceMs);
     }
   }
 
   async function handleStart() {
+    if (actionBusy) return;
+    actionBusy = true;
     try {
       statusBanner = null;
       await api.startJob(activeProfile);
       await refreshState();
     } catch (e) {
       statusBanner = { kind: "error", text: String(e) };
+    } finally {
+      actionBusy = false;
     }
   }
 
   async function handlePauseResume() {
+    if (actionBusy) return;
+    actionBusy = true;
     try {
       if (snapshot.paused) {
         await api.resumeJob();
@@ -209,12 +244,27 @@
       await refreshState();
     } catch (e) {
       statusBanner = { kind: "error", text: String(e) };
+    } finally {
+      actionBusy = false;
     }
   }
 
   async function handleStop() {
+    if (actionBusy) return;
+    actionBusy = true;
     try {
       await api.stopJob();
+      await refreshState();
+    } catch (e) {
+      statusBanner = { kind: "error", text: String(e) };
+    } finally {
+      actionBusy = false;
+    }
+  }
+
+  async function handleClearLogs() {
+    try {
+      await api.clearLogs();
       await refreshState();
     } catch (e) {
       statusBanner = { kind: "error", text: String(e) };
@@ -337,15 +387,15 @@
             <span>{activeProfile.name}</span>
           </div>
           <div style="display:flex; gap:8px; flex-wrap:wrap;">
-            <button class="cel-btn primary" disabled={snapshot.running} onclick={handleStart}>
+            <button class="cel-btn primary" disabled={actionBusy || snapshot.running} onclick={handleStart}>
               <img src={BLENDER_ICONS.play} alt="" />
               {dict.start}
             </button>
-            <button class="cel-btn warn" disabled={!snapshot.running} onclick={handlePauseResume}>
+            <button class="cel-btn warn" disabled={actionBusy || !snapshot.running} onclick={handlePauseResume}>
               <img src={BLENDER_ICONS.pause} alt="" />
               {snapshot.paused ? dict.resume : dict.pause}
             </button>
-            <button class="cel-btn danger" disabled={!snapshot.running} onclick={handleStop}>
+            <button class="cel-btn danger" disabled={actionBusy || !snapshot.running} onclick={handleStop}>
               <img src={BLENDER_ICONS.stop} alt="" />
               {dict.stop}
             </button>
@@ -382,7 +432,7 @@
               .split("\n")
               .map((s) => s.trim())
               .filter(Boolean);
-            updateActiveProfile((p) => { p.urls = lines.length ? lines : ["https://example.com"]; });
+            updateActiveProfile((p) => { p.urls = lines.length ? lines : ["https://example.com"]; }, 250);
           }}
         ></textarea>
 
@@ -404,7 +454,9 @@
             <div class="preset-row">
               {#each [10, 50, 100, 250, 500] as preset (preset)}
                 <button
+                  type="button"
                   class="chip"
+                  aria-pressed={activeProfile.concurrency === preset}
                   class:active={activeProfile.concurrency === preset}
                   onclick={() => updateActiveProfile((p) => { p.concurrency = preset; })}
                 >
@@ -519,14 +571,16 @@
             value={activeProfile.name}
             oninput={(e) => {
               const nextName = (e.currentTarget as HTMLInputElement).value;
-              updateActiveProfile((p) => { p.name = nextName || "Untitled Deck"; });
+              updateActiveProfile((p) => { p.name = nextName || "Untitled Deck"; }, 250);
             }}
           />
         </div>
         <div class="theme-grid">
           {#each settings.profiles as prof (prof.id)}
             <button
+              type="button"
               class="theme-card"
+              aria-pressed={prof.id === settings.active_profile_id}
               class:active={prof.id === settings.active_profile_id}
               onclick={() => {
                 settings.active_profile_id = prof.id;
@@ -554,7 +608,9 @@
         <div class="theme-grid">
           {#each engineModes as m (m.id)}
             <button
+              type="button"
               class="theme-card"
+              aria-pressed={activeProfile.engine_mode === m.id}
               class:active={activeProfile.engine_mode === m.id}
               onclick={() => updateActiveProfile((p) => { p.engine_mode = m.id; })}
             >
@@ -577,7 +633,7 @@
             value={activeProfile.cdp_endpoint ?? ""}
             oninput={(e) => {
               const v = (e.currentTarget as HTMLInputElement).value.trim();
-              updateActiveProfile((p) => { p.cdp_endpoint = v || null; });
+              updateActiveProfile((p) => { p.cdp_endpoint = v || null; }, 250);
             }}
           />
         </div>
@@ -616,6 +672,7 @@
         </div>
         <textarea
           id="proxies-input"
+          aria-label={dict.proxyPool}
           class="cel-textarea"
           rows="3"
           placeholder="http://user:pass@host:8080 or socks5://127.0.0.1:1080"
@@ -625,7 +682,7 @@
               .split("\n")
               .map((s) => s.trim())
               .filter(Boolean);
-            updateActiveProfile((p) => { p.proxy_pool.proxies = list; });
+            updateActiveProfile((p) => { p.proxy_pool.proxies = list; }, 250);
           }}
         ></textarea>
       </section>
@@ -661,15 +718,15 @@
         <div class="field-grid">
           <div>
             <div class="field-label">CPU: {metrics.cpu_percent.toFixed(1)}%</div>
-            <div class="meter-track"><div class="meter-fill" style={`width:${Math.min(100, metrics.cpu_percent)}%`}></div></div>
+            <div class="meter-track" role="progressbar" aria-label="CPU usage" aria-valuemin="0" aria-valuemax="100" aria-valuenow={Math.round(Math.min(100, metrics.cpu_percent))}><div class="meter-fill" style={`width:${Math.min(100, metrics.cpu_percent)}%`}></div></div>
           </div>
           <div>
             <div class="field-label">RAM: {metrics.ram_used_mb} / {metrics.ram_total_mb} MB ({metrics.ram_percent.toFixed(1)}%)</div>
-            <div class="meter-track"><div class="meter-fill" style={`width:${Math.min(100, metrics.ram_percent)}%`}></div></div>
+            <div class="meter-track" role="progressbar" aria-label="RAM usage" aria-valuemin="0" aria-valuemax="100" aria-valuenow={Math.round(Math.min(100, metrics.ram_percent))}><div class="meter-fill" style={`width:${Math.min(100, metrics.ram_percent)}%`}></div></div>
           </div>
           <div>
             <div class="field-label">DISK: {metrics.disk_used_gb.toFixed(1)} / {metrics.disk_total_gb.toFixed(1)} GB ({metrics.disk_percent.toFixed(1)}%)</div>
-            <div class="meter-track"><div class="meter-fill" style={`width:${Math.min(100, metrics.disk_percent)}%`}></div></div>
+            <div class="meter-track" role="progressbar" aria-label="Disk usage" aria-valuemin="0" aria-valuemax="100" aria-valuenow={Math.round(Math.min(100, metrics.disk_percent))}><div class="meter-fill" style={`width:${Math.min(100, metrics.disk_percent)}%`}></div></div>
           </div>
         </div>
 
@@ -740,7 +797,9 @@
           <div style="display:flex; gap:8px; flex-wrap:wrap;">
             {#each ["ALL", "DEBUG", "INFO", "WARN", "ERROR"] as lvl (lvl)}
               <button
+                type="button"
                 class="chip"
+                aria-pressed={logFilter === lvl}
                 class:active={logFilter === lvl}
                 onclick={() => {
                   logFilter = lvl as LogLevel | "ALL";
@@ -753,7 +812,7 @@
             <button class="cel-btn accent" onclick={handleExportLogs}>
               {dict.exportLogs}
             </button>
-            <button class="cel-btn" onclick={() => void api.clearLogs().then(refreshState)}>
+            <button class="cel-btn" onclick={handleClearLogs}>
               {dict.clearLogs}
             </button>
           </div>
@@ -761,6 +820,7 @@
         <input
           class="cel-input"
           style="margin-bottom:10px;"
+          aria-label={dict.filterLogsPlaceholder}
           placeholder={dict.filterLogsPlaceholder}
           bind:value={logSearch}
           oninput={() => void refreshState()}
@@ -777,6 +837,7 @@
             class="cel-textarea"
             style="margin-top: 10px;"
             rows="4"
+            aria-label={dict.exportLogs}
             readonly
             value={exportedLogsPreview}
           ></textarea>
@@ -795,7 +856,9 @@
         <div class="theme-grid">
           {#each STUDIO_THEMES as th (th.id)}
             <button
+              type="button"
               class="theme-card"
+              aria-pressed={settings.theme === th.id}
               class:active={settings.theme === th.id}
               onclick={() => {
                 settings.theme = th.id;
@@ -862,6 +925,7 @@
           class="cel-textarea"
           style="margin-top: 10px;"
           rows="4"
+          aria-label={dict.importPlaceholder}
           placeholder={dict.importPlaceholder}
           bind:value={importBuffer}
         ></textarea>

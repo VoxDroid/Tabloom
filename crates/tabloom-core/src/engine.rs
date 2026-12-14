@@ -1,12 +1,13 @@
 use std::collections::HashMap;
 use std::error::Error as StdError;
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, ACCEPT_LANGUAGE};
 use serde::{Deserialize, Serialize};
-use tokio::sync::{watch, Mutex as AsyncMutex, Semaphore};
+use tokio::sync::{watch, Mutex as AsyncMutex, Notify, Semaphore};
 use tokio::task::JoinHandle;
 use tokio::time::{timeout_at, Instant as TokioInstant};
 
@@ -14,7 +15,7 @@ use crate::cdp::CdpClient;
 use crate::config::{EngineMode, JobProfile};
 use crate::error::{Result, TabloomError};
 use crate::logger::{lock_unpoisoned, LogBuffer, LogLevel};
-use crate::proxy::{redact_url_credentials, ProxySelector};
+use crate::proxy::{redact_url_credentials, redact_urls_in_text, ProxySelector};
 
 #[cfg(target_os = "android")]
 const DEFAULT_USER_AGENT: &str = "Mozilla/5.0 (Linux; Android 14; Mobile) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36 Tabloom/2.0";
@@ -91,6 +92,30 @@ struct ActiveRun {
     control_tx: watch::Sender<ControlSignal>,
     handles: Mutex<Vec<JoinHandle<()>>>,
     workers_ref: Arc<Mutex<Vec<WorkerSnapshot>>>,
+    remaining_workers: Arc<AtomicUsize>,
+    done_notify: Arc<Notify>,
+}
+
+impl ActiveRun {
+    fn is_active(&self) -> bool {
+        self.remaining_workers.load(Ordering::Acquire) > 0
+            || lock_unpoisoned(&self.handles)
+                .iter()
+                .any(|h| !h.is_finished())
+    }
+}
+
+struct WorkerDoneGuard {
+    remaining: Arc<AtomicUsize>,
+    done_notify: Arc<Notify>,
+}
+
+impl Drop for WorkerDoneGuard {
+    fn drop(&mut self) {
+        if self.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.done_notify.notify_waiters();
+        }
+    }
 }
 
 /// Singleflight TTL DNS cache backed by OS `lookup_host` (Android `dnsproxyd`-safe).
@@ -312,13 +337,7 @@ impl TabloomEngine {
 
     pub fn is_running(&self) -> bool {
         let guard = lock_unpoisoned(&self.active_run);
-        guard.as_ref().is_some_and(|run| {
-            let handles = lock_unpoisoned(&run.handles);
-            handles.iter().any(|h| !h.is_finished())
-                || lock_unpoisoned(&run.workers_ref)
-                    .iter()
-                    .any(|w| matches!(w.status, WorkerStatus::Running | WorkerStatus::Paused))
-        })
+        guard.as_ref().is_some_and(|run| run.is_active())
     }
 
     pub fn start(&self, profile: JobProfile) -> Result<()> {
@@ -347,10 +366,7 @@ impl TabloomEngine {
         };
 
         let mut run_guard = lock_unpoisoned(&self.active_run);
-        if run_guard
-            .as_ref()
-            .is_some_and(|r| lock_unpoisoned(&r.handles).iter().any(|h| !h.is_finished()))
-        {
+        if run_guard.as_ref().is_some_and(|r| r.is_active()) {
             return Err(TabloomError::AlreadyRunning);
         }
 
@@ -361,7 +377,7 @@ impl TabloomEngine {
             .map(|id| WorkerSnapshot {
                 worker_id: id,
                 status: WorkerStatus::Running,
-                url: profile.url_for(id, 0).to_string(),
+                url: redact_url_credentials(profile.url_for(id, 0)),
                 cycle: 0,
                 target_iterations: profile.iterations,
                 last_status_code: None,
@@ -390,6 +406,9 @@ impl TabloomEngine {
             shared_profile.concurrency.clamp(1, MAX_IN_FLIGHT_SOCKETS),
         ));
 
+        let remaining_workers = Arc::new(AtomicUsize::new(shared_profile.concurrency));
+        let done_notify = Arc::new(Notify::new());
+
         for worker_id in 0..shared_profile.concurrency {
             let prof = Arc::clone(&shared_profile);
             let run_workers = Arc::clone(&workers_ref);
@@ -398,17 +417,25 @@ impl TabloomEngine {
             let rx = control_rx.clone();
             let pool_ref = http_pool.clone();
             let gate = Arc::clone(&in_flight_gate);
+            let done_guard = WorkerDoneGuard {
+                remaining: Arc::clone(&remaining_workers),
+                done_notify: Arc::clone(&done_notify),
+            };
 
-            let handle = tokio::spawn(run_worker_loop(
-                worker_id,
-                prof,
-                run_workers,
-                logs_ref,
-                proxy_sel,
-                rx,
-                pool_ref,
-                gate,
-            ));
+            let handle = tokio::spawn(async move {
+                let _done_guard = done_guard;
+                run_worker_loop(
+                    worker_id,
+                    prof,
+                    run_workers,
+                    logs_ref,
+                    proxy_sel,
+                    rx,
+                    pool_ref,
+                    gate,
+                )
+                .await;
+            });
             handles.push(handle);
         }
 
@@ -416,6 +443,8 @@ impl TabloomEngine {
             control_tx,
             handles: Mutex::new(handles),
             workers_ref,
+            remaining_workers,
+            done_notify,
         }));
         Ok(())
     }
@@ -423,13 +452,7 @@ impl TabloomEngine {
     pub fn pause(&self) -> Result<()> {
         let mut guard = lock_unpoisoned(&self.active_run);
         let run = guard.as_ref().ok_or(TabloomError::NotRunning)?;
-        let any_active = lock_unpoisoned(&run.handles)
-            .iter()
-            .any(|h| !h.is_finished())
-            || lock_unpoisoned(&run.workers_ref)
-                .iter()
-                .any(|w| matches!(w.status, WorkerStatus::Running | WorkerStatus::Paused));
-        if !any_active {
+        if !run.is_active() {
             *guard = None;
             return Err(TabloomError::NotRunning);
         }
@@ -449,13 +472,7 @@ impl TabloomEngine {
     pub fn resume(&self) -> Result<()> {
         let mut guard = lock_unpoisoned(&self.active_run);
         let run = guard.as_ref().ok_or(TabloomError::NotRunning)?;
-        let any_active = lock_unpoisoned(&run.handles)
-            .iter()
-            .any(|h| !h.is_finished())
-            || lock_unpoisoned(&run.workers_ref)
-                .iter()
-                .any(|w| matches!(w.status, WorkerStatus::Running | WorkerStatus::Paused));
-        if !any_active {
+        if !run.is_active() {
             *guard = None;
             return Err(TabloomError::NotRunning);
         }
@@ -486,13 +503,7 @@ impl TabloomEngine {
         }
         .ok_or(TabloomError::NotRunning)?;
 
-        let any_unfinished = lock_unpoisoned(&run.handles)
-            .iter()
-            .any(|h| !h.is_finished())
-            || lock_unpoisoned(&run.workers_ref)
-                .iter()
-                .any(|w| matches!(w.status, WorkerStatus::Running | WorkerStatus::Paused));
-        if !any_unfinished {
+        if !run.is_active() {
             return Err(TabloomError::NotRunning);
         }
 
@@ -534,6 +545,13 @@ impl TabloomEngine {
             return;
         };
         let _keepalive = run.control_tx.clone();
+        loop {
+            let notified = run.done_notify.notified();
+            if run.remaining_workers.load(Ordering::Acquire) == 0 {
+                break;
+            }
+            notified.await;
+        }
         let handles = std::mem::take(&mut *lock_unpoisoned(&run.handles));
         for h in handles {
             let _ = h.await;
@@ -868,7 +886,7 @@ fn format_error_chain(err: &reqwest::Error) -> String {
         out.push_str(&src.to_string());
         current = src.source();
     }
-    out
+    redact_urls_in_text(&out)
 }
 
 fn is_retryable_error(err: &reqwest::Error) -> bool {
@@ -923,9 +941,9 @@ async fn execute_http_cycle(
         let remaining = cycle_deadline.saturating_duration_since(now);
 
         let attempt_res: std::result::Result<u16, reqwest::Error> = {
-            let _permit = gate
-                .acquire()
+            let _permit = timeout_at(cycle_deadline, gate.acquire())
                 .await
+                .map_err(|_| TabloomError::Network("cycle deadline exceeded".to_string()))?
                 .map_err(|_| TabloomError::Network("in-flight semaphore closed".to_string()))?;
             // Attempts 0..2 use pooled HTTP/2+HTTP/1.1; retries >= 2 fall back to a fresh HTTP/1.1 socket.
             let client = if attempt < 2 {
@@ -941,6 +959,7 @@ async fn execute_http_cycle(
                 Ok(mut resp) => {
                     let status = resp.status().as_u16();
                     let mut drained: usize = 0;
+                    let mut body_err: Option<reqwest::Error> = None;
                     loop {
                         match resp.chunk().await {
                             Ok(Some(chunk)) => {
@@ -950,10 +969,16 @@ async fn execute_http_cycle(
                                 }
                             }
                             Ok(None) => break,
-                            Err(e) => return Err(TabloomError::Network(format_error_chain(&e))),
+                            Err(e) => {
+                                body_err = Some(e);
+                                break;
+                            }
                         }
                     }
-                    Ok(status)
+                    match body_err {
+                        Some(e) => Err(e),
+                        None => Ok(status),
+                    }
                 }
                 Err(e) => Err(e),
             }
@@ -1455,70 +1480,96 @@ mod tests {
         .unwrap();
         assert!(dup_pool.pair_for(Some("http://127.0.0.1:8080")).is_ok());
 
-        // 3. is_running when handles are finished and workers_ref has Running vs Stopped
+        // 3. is_running with remaining_workers > 0 vs 0
         let eng = TabloomEngine::new(16);
         let (tx, _rx) = watch::channel(ControlSignal::Run);
-        let finished_handle = tokio::spawn(async {});
-        tokio::time::sleep(Duration::from_millis(10)).await;
-        assert!(finished_handle.is_finished());
-        let workers_ref = Arc::new(Mutex::new(vec![WorkerSnapshot {
-            worker_id: 0,
-            status: WorkerStatus::Running,
-            url: "http://example.com".to_string(),
-            cycle: 0,
-            target_iterations: 1,
-            last_status_code: None,
-            avg_latency_ms: 0.0,
-            errors: 0,
-            proxy_used: None,
-        }]));
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
+        let finished_handle = tokio::spawn(async move {
+            let _ = done_tx.send(());
+        });
+        let _ = done_rx.await;
+        tokio::task::yield_now().await;
+        let remaining = Arc::new(AtomicUsize::new(1));
+        let notify = Arc::new(Notify::new());
         *lock_unpoisoned(&eng.active_run) = Some(Arc::new(ActiveRun {
             control_tx: tx,
             handles: Mutex::new(vec![finished_handle]),
-            workers_ref: Arc::clone(&workers_ref),
+            workers_ref: Arc::new(Mutex::new(Vec::new())),
+            remaining_workers: Arc::clone(&remaining),
+            done_notify: Arc::clone(&notify),
         }));
         assert!(eng.is_running());
-        workers_ref.lock().unwrap()[0].status = WorkerStatus::Stopped;
+        remaining.store(0, Ordering::Release);
         assert!(!eng.is_running());
         let _ = eng.stop().await;
 
         // 3a. wait_for_completion on idle engine (covers None branch in unit binary)
         TabloomEngine::new(8).wait_for_completion().await;
 
-        // 3b. wait_for_completion when active_run is cleared before handles finish
+        // 3b. wait_for_completion when active_run is cleared before workers finish
         let eng2 = Arc::new(TabloomEngine::new(8));
         let (tx2, _rx2) = watch::channel(ControlSignal::Run);
-        let h2 = tokio::spawn(async {
-            tokio::time::sleep(Duration::from_millis(40)).await;
+        let gate2 = Arc::new(Notify::new());
+        let gate2_c = Arc::clone(&gate2);
+        let rem2 = Arc::new(AtomicUsize::new(1));
+        let done2 = Arc::new(Notify::new());
+        let guard2 = WorkerDoneGuard {
+            remaining: Arc::clone(&rem2),
+            done_notify: Arc::clone(&done2),
+        };
+        let h2 = tokio::spawn(async move {
+            let _g = guard2;
+            gate2_c.notified().await;
         });
         *lock_unpoisoned(&eng2.active_run) = Some(Arc::new(ActiveRun {
             control_tx: tx2,
             handles: Mutex::new(vec![h2]),
             workers_ref: Arc::new(Mutex::new(Vec::new())),
+            remaining_workers: rem2,
+            done_notify: done2,
         }));
         let eng2_c = Arc::clone(&eng2);
         let waiter = tokio::spawn(async move { eng2_c.wait_for_completion().await });
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        tokio::task::yield_now().await;
         *lock_unpoisoned(&eng2.active_run) = None;
+        gate2.notify_one();
         waiter.await.unwrap();
 
         // 3c. wait_for_completion clearing active_run naturally + start() AlreadyRunning
-        let eng3 = TabloomEngine::new(8);
+        let eng3 = Arc::new(TabloomEngine::new(8));
         let (tx3, _rx3) = watch::channel(ControlSignal::Run);
-        let h3 = tokio::spawn(async {
-            tokio::time::sleep(Duration::from_millis(30)).await;
+        let gate3 = Arc::new(Notify::new());
+        let gate3_c = Arc::clone(&gate3);
+        let rem3 = Arc::new(AtomicUsize::new(1));
+        let done3 = Arc::new(Notify::new());
+        let guard3 = WorkerDoneGuard {
+            remaining: Arc::clone(&rem3),
+            done_notify: Arc::clone(&done3),
+        };
+        let h3 = tokio::spawn(async move {
+            let _g = guard3;
+            gate3_c.notified().await;
         });
         *lock_unpoisoned(&eng3.active_run) = Some(Arc::new(ActiveRun {
             control_tx: tx3,
             handles: Mutex::new(vec![h3]),
             workers_ref: Arc::new(Mutex::new(Vec::new())),
+            remaining_workers: rem3,
+            done_notify: done3,
         }));
         let dup_prof = JobProfile {
             urls: vec!["http://127.0.0.1:9/".to_string()],
             ..Default::default()
         };
-        assert!(eng3.start(dup_prof).is_err());
-        eng3.wait_for_completion().await;
+        assert_eq!(
+            eng3.start(dup_prof).unwrap_err(),
+            TabloomError::AlreadyRunning
+        );
+        let eng3_c = Arc::clone(&eng3);
+        let waiter3 = tokio::spawn(async move { eng3_c.wait_for_completion().await });
+        tokio::task::yield_now().await;
+        gate3.notify_one();
+        waiter3.await.unwrap();
 
         // 4. run_worker_loop with empty HttpClientPool -> pair_for Err branch
         let mut prof = JobProfile {
@@ -1593,6 +1644,80 @@ mod tests {
         assert_ne!(res, CycleOutcome::Stopped);
         assert!(format!("{res:?}").contains("200"));
         assert!(format!("{:?}", CycleOutcome::Stopped).contains("Stopped"));
+        // 5b. run_worker_loop receiving ControlSignal::Stop mid-HTTP-request hits CycleOutcome::Stopped
+        let stop_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stop_addr = stop_listener.local_addr().unwrap();
+        let (acc_tx, acc_rx) = tokio::sync::oneshot::channel::<()>();
+        let (rel_tx, rel_rx) = tokio::sync::oneshot::channel::<()>();
+        let stop_srv = tokio::spawn(async move {
+            let (sock, _) = stop_listener.accept().await.unwrap();
+            drop(sock);
+            let _ = acc_tx.send(());
+            let _ = rel_rx.await;
+        });
+        let stop_prof = Arc::new(JobProfile {
+            urls: vec![format!("http://{stop_addr}/slow")],
+            concurrency: 1,
+            iterations: 0,
+            timing: crate::TimingConfig {
+                interval_ms: 0,
+                jitter_ms: 0,
+                timeout_ms: 5_000,
+            },
+            ..Default::default()
+        });
+        let stop_wref = Arc::new(Mutex::new(vec![WorkerSnapshot {
+            worker_id: 0,
+            status: WorkerStatus::Running,
+            url: format!("http://{stop_addr}/slow"),
+            cycle: 0,
+            target_iterations: 0,
+            last_status_code: None,
+            avg_latency_ms: 0.0,
+            errors: 0,
+            proxy_used: None,
+        }]));
+        let (stop_tx, stop_rx) = watch::channel(ControlSignal::Run);
+        let stop_pool = Arc::new(HttpClientPool::new(5_000, 2, &[]).unwrap());
+        let stop_gate = Arc::new(Semaphore::new(2));
+        let stop_wref_c = Arc::clone(&stop_wref);
+        let worker_task = tokio::spawn(async move {
+            run_worker_loop(
+                0,
+                stop_prof,
+                stop_wref_c,
+                LogBuffer::new(16),
+                None,
+                stop_rx,
+                stop_pool,
+                stop_gate,
+            )
+            .await;
+        });
+        let _ = acc_rx.await;
+        let _ = stop_tx.send(ControlSignal::Stop);
+        worker_task.await.unwrap();
+        let _ = rel_tx.send(());
+        let _ = stop_srv.await;
+        assert_eq!(stop_wref.lock().unwrap()[0].status, WorkerStatus::Stopped);
+
+        // 6. Semaphore permit acquisition times out under cycle_deadline
+        let zero_gate = Semaphore::new(0);
+        let gate_err = execute_http_turbo_step(
+            &ok_pool,
+            None,
+            &zero_gate,
+            &mut rx_p,
+            0,
+            0,
+            "http://127.0.0.1:9/",
+            None,
+            10,
+        )
+        .await
+        .unwrap_err();
+        assert!(gate_err.to_string().contains("cycle deadline exceeded"));
+
         drop(tx_p);
         let _ = pause_task.await;
         let _ = srv.await;
