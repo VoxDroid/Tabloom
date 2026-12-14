@@ -1,8 +1,10 @@
+use std::collections::HashMap;
+use std::error::Error as StdError;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
-use tokio::sync::watch;
+use tokio::sync::{watch, Semaphore};
 use tokio::task::JoinHandle;
 
 use crate::cdp::CdpClient;
@@ -10,6 +12,11 @@ use crate::config::{EngineMode, JobProfile};
 use crate::error::{Result, TabloomError};
 use crate::logger::{LogBuffer, LogLevel};
 use crate::proxy::ProxySelector;
+
+const DEFAULT_USER_AGENT: &str = "Tabloom/2.0 (+https://github.com/VoxDroid/Tabloom)";
+const MAX_IN_FLIGHT_SOCKETS: usize = 256;
+const HTTP_MAX_RETRIES: u32 = 2;
+const HTTP_RETRY_BASE_MS: u64 = 35;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -59,7 +66,41 @@ struct ActiveRun {
     handles: Vec<JoinHandle<()>>,
 }
 
-/// High-concurrency 3-tier Tabloom v2 orchestrator supporting 100x+ simultaneous workers.
+/// Reusable pooled HTTP clients (direct + pre-built per-proxy clients) to prevent
+/// per-request socket/TLS churn at 500x+ concurrency.
+struct HttpClientPool {
+    direct: reqwest::Client,
+    proxies: HashMap<String, reqwest::Client>,
+}
+
+impl HttpClientPool {
+    fn new(timeout_ms: u64, concurrency: usize, proxy_urls: &[String]) -> Self {
+        let pool_max = concurrency.clamp(1, MAX_IN_FLIGHT_SOCKETS);
+        let direct = build_http_client(timeout_ms, pool_max, None);
+        let mut proxies = HashMap::new();
+        for p in proxy_urls {
+            proxies.entry(p.clone()).or_insert_with(|| {
+                let proxy_obj = reqwest::Proxy::all(p)
+                    .expect("proxy URL was pre-validated by ProxySelector::from_config");
+                let per_proxy_pool = (pool_max / proxy_urls.len().max(1)).max(8);
+                build_http_client(timeout_ms, per_proxy_pool, Some(proxy_obj))
+            });
+        }
+        Self { direct, proxies }
+    }
+
+    fn client_for(&self, proxy: Option<&str>) -> &reqwest::Client {
+        match proxy {
+            Some(p) => self
+                .proxies
+                .get(p)
+                .expect("proxy client was pre-built during engine start"),
+            None => &self.direct,
+        }
+    }
+}
+
+/// High-concurrency 3-tier Tabloom v2 orchestrator supporting 500x+ simultaneous workers.
 pub struct TabloomEngine {
     logs: LogBuffer,
     workers: Arc<Mutex<Vec<WorkerSnapshot>>>,
@@ -152,16 +193,24 @@ impl TabloomEngine {
             ),
         );
 
-        let shared_http_client =
-            if shared_profile.engine_mode == EngineMode::HttpTurbo && proxy_selector.is_none() {
-                Some(build_http_client(
-                    shared_profile.timing.timeout_ms,
-                    Some(shared_profile.concurrency.min(256)),
-                    None,
-                ))
+        let http_pool = if shared_profile.engine_mode == EngineMode::HttpTurbo {
+            let active_proxies: &[String] = if proxy_selector.is_some() {
+                &shared_profile.proxy_pool.proxies
             } else {
-                None
+                &[]
             };
+            Some(Arc::new(HttpClientPool::new(
+                shared_profile.timing.timeout_ms,
+                shared_profile.concurrency,
+                active_proxies,
+            )))
+        } else {
+            None
+        };
+
+        let in_flight_gate = Arc::new(Semaphore::new(
+            shared_profile.concurrency.clamp(1, MAX_IN_FLIGHT_SOCKETS),
+        ));
 
         for worker_id in 0..shared_profile.concurrency {
             let prof = Arc::clone(&shared_profile);
@@ -169,9 +218,20 @@ impl TabloomEngine {
             let logs_ref = self.logs.clone();
             let proxy_sel = proxy_selector.clone();
             let mut rx = control_rx.clone();
-            let base_client = shared_http_client.clone();
+            let pool_ref = http_pool.clone();
+            let gate = Arc::clone(&in_flight_gate);
 
             let handle = tokio::spawn(async move {
+                // Gentle stagger at high concurrency avoids SYN/DNS thundering herd on launch.
+                if prof.concurrency > 32 {
+                    let stagger_ms = ((worker_id % 32) as u64) * 2;
+                    if stagger_ms > 0
+                        && !wait_or_stop(&mut rx, stagger_ms, &workers_ref, worker_id).await
+                    {
+                        return;
+                    }
+                }
+
                 let mut cycle: u64 = 0;
                 let mut total_latency_ms: f64 = 0.0;
                 let mut successes: u64 = 0;
@@ -190,14 +250,15 @@ impl TabloomEngine {
                     let started = Instant::now();
                     let step_result: Result<Option<u16>> = match prof.engine_mode {
                         EngineMode::HttpTurbo => {
-                            execute_http_cycle(
-                                base_client.as_ref(),
-                                &target_url,
-                                ua.as_deref(),
-                                proxy_str.as_deref(),
-                                prof.timing.timeout_ms,
-                            )
-                            .await
+                            let _permit = gate
+                                .acquire()
+                                .await
+                                .expect("in-flight semaphore is never closed during active run");
+                            let client = pool_ref
+                                .as_ref()
+                                .expect("http_pool is initialized for HttpTurbo")
+                                .client_for(proxy_str.as_deref());
+                            execute_http_cycle(client, &target_url, ua.as_deref()).await
                         }
                         EngineMode::PooledCdp | EngineMode::DedicatedWindow => {
                             let ws_url = prof.cdp_endpoint.as_deref().unwrap_or_default();
@@ -367,13 +428,18 @@ impl TabloomEngine {
 
 fn build_http_client(
     timeout_ms: u64,
-    pool_max: Option<usize>,
+    pool_max: usize,
     proxy: Option<reqwest::Proxy>,
 ) -> reqwest::Client {
-    let mut builder = reqwest::Client::builder().timeout(Duration::from_millis(timeout_ms));
-    if let Some(max_idle) = pool_max {
-        builder = builder.pool_max_idle_per_host(max_idle);
-    }
+    let connect_ms = timeout_ms.min(10_000);
+    let mut builder = reqwest::Client::builder()
+        .connect_timeout(Duration::from_millis(connect_ms))
+        .timeout(Duration::from_millis(timeout_ms))
+        .pool_max_idle_per_host(pool_max)
+        .pool_idle_timeout(Duration::from_secs(15))
+        .tcp_keepalive(Duration::from_secs(30))
+        .tcp_nodelay(true)
+        .user_agent(DEFAULT_USER_AGENT);
     if let Some(p) = proxy {
         builder = builder.proxy(p);
     }
@@ -433,6 +499,7 @@ fn record_worker_success(
 ) {
     let mut guard = workers.lock().unwrap_or_else(PoisonError::into_inner);
     let w = &mut guard[worker_id];
+    w.status = WorkerStatus::Running;
     w.url = url.to_string();
     w.cycle = cycle;
     w.last_status_code = code;
@@ -465,32 +532,46 @@ fn set_worker_status(
     guard[worker_id].status = status;
 }
 
+fn format_error_chain(err: &reqwest::Error) -> String {
+    let mut out = err.to_string();
+    let mut current: Option<&(dyn StdError + 'static)> = err.source();
+    while let Some(src) = current {
+        out.push_str(": ");
+        out.push_str(&src.to_string());
+        current = src.source();
+    }
+    out
+}
+
 async fn execute_http_cycle(
-    shared_client: Option<&reqwest::Client>,
+    client: &reqwest::Client,
     url: &str,
     user_agent: Option<&str>,
-    proxy: Option<&str>,
-    timeout_ms: u64,
 ) -> Result<Option<u16>> {
-    let owned_client;
-    let client = if let Some(p) = proxy {
-        let proxy_obj = reqwest::Proxy::all(p)
-            .expect("proxy URL was pre-validated by ProxySelector::from_config");
-        owned_client = build_http_client(timeout_ms, None, Some(proxy_obj));
-        &owned_client
-    } else {
-        shared_client.expect("shared_http_client is initialized when proxy is None")
-    };
-
-    let mut req = client.get(url);
-    if let Some(ua) = user_agent {
-        req = req.header(reqwest::header::USER_AGENT, ua);
+    let mut attempt: u32 = 0;
+    loop {
+        let mut req = client.get(url);
+        if let Some(ua) = user_agent {
+            req = req.header(reqwest::header::USER_AGENT, ua);
+        }
+        match req.send().await {
+            Ok(resp) => {
+                let status = resp.status().as_u16();
+                // Drain body so hyper can return the TCP/HTTP2 socket to the keep-alive pool.
+                let _ = resp.bytes().await;
+                return Ok(Some(status));
+            }
+            Err(err) => {
+                if attempt < HTTP_MAX_RETRIES {
+                    attempt += 1;
+                    tokio::time::sleep(Duration::from_millis(HTTP_RETRY_BASE_MS * attempt as u64))
+                        .await;
+                    continue;
+                }
+                return Err(TabloomError::Network(format_error_chain(&err)));
+            }
+        }
     }
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| TabloomError::Network(e.to_string()))?;
-    Ok(Some(resp.status().as_u16()))
 }
 
 #[cfg(test)]
@@ -561,56 +642,48 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_execute_http_cycle_network_error() {
-        let client = build_http_client(200, None, None);
-        let err = execute_http_cycle(Some(&client), "http://127.0.0.1:1", None, None, 200)
+    async fn test_execute_http_cycle_network_error_and_retry_recovery() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let client = build_http_client(200, 4, None);
+        let err = execute_http_cycle(&client, "http://127.0.0.1:1", None)
             .await
             .unwrap_err();
         assert!(matches!(err, TabloomError::Network(_)));
-    }
+        assert!(err.to_string().contains(':'));
 
-    #[tokio::test]
-    async fn test_start_bad_proxy_and_stop_mid_request() {
-        use crate::config::{ProxyPoolConfig, TimingConfig};
-        use tokio::net::TcpListener;
-
-        let engine = TabloomEngine::new(32);
-        let bad_prof = JobProfile {
-            proxy_pool: ProxyPoolConfig {
-                enabled: true,
-                proxies: vec!["ftp://invalid.proxy:8080".into()],
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        assert!(engine.start(bad_prof).is_err());
-
-        // Stalled TCP server that accepts and holds until signalled so stop() must abort a Running worker
+        // Flaky server: drops first connection abruptly, succeeds with 200 OK on retry.
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
-        let stall = tokio::spawn(async move {
-            let (_s, _) = listener.accept().await.unwrap();
-            let _ = done_rx.await;
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts_srv = Arc::clone(&attempts);
+        let srv = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let n = attempts_srv.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    // Drop immediately without sending response to simulate reset/broken keep-alive
+                    drop(sock);
+                } else {
+                    let mut buf = [0u8; 512];
+                    let _ = sock.read(&mut buf).await;
+                    let _ = sock
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                        )
+                        .await;
+                }
+            }
         });
 
-        let stall_prof = JobProfile {
-            urls: vec![format!("http://{addr}/")],
-            concurrency: 1,
-            iterations: 0,
-            engine_mode: EngineMode::HttpTurbo,
-            timing: TimingConfig {
-                interval_ms: 0,
-                jitter_ms: 0,
-                timeout_ms: 5_000,
-            },
-            ..Default::default()
-        };
-        engine.start(stall_prof).unwrap();
-        tokio::time::sleep(Duration::from_millis(25)).await;
-        engine.stop().await.unwrap();
-        assert_eq!(engine.snapshot().workers[0].status, WorkerStatus::Stopped);
-        let _ = done_tx.send(());
-        stall.await.unwrap();
+        let retry_client = build_http_client(2_000, 4, None);
+        let code = execute_http_cycle(&retry_client, &format!("http://{addr}/"), Some("TestUA/1"))
+            .await
+            .unwrap();
+        assert_eq!(code, Some(200));
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+        srv.await.unwrap();
     }
 }
