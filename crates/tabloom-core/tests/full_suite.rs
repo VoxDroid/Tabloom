@@ -1471,6 +1471,11 @@ async fn test_round2_redaction_validation_and_lifecycle_hardening() {
     assert!(!cleaned.contains("Secret456"));
     assert!(cleaned.contains("***@127.0.0.1:9/a"));
     assert!(cleaned.contains("***@127.0.0.1:1080"));
+    // Multi-byte UTF-8 delimiters immediately before scheme:// must not panic
+    let utf8_msg = "接続エラー“https://alice:Utf8Secret@example.com/path”";
+    let utf8_cleaned = redact_urls_in_text(utf8_msg);
+    assert!(!utf8_cleaned.contains("Utf8Secret"));
+    assert!(utf8_cleaned.contains("“https://***@example.com/path"));
 
     // 4. JobProfile::validate rejects out-of-bounds recipe steps & extra_args
     let bad_wait = JobProfile {

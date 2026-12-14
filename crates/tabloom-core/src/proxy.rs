@@ -39,8 +39,10 @@ pub fn redact_urls_in_text(input: &str) -> String {
     while let Some(scheme_pos) = rest.find("://") {
         let before = &rest[..scheme_pos];
         let scheme_start = before
-            .rfind(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')))
-            .map_or(0, |idx| idx + 1);
+            .char_indices()
+            .rev()
+            .find(|(_, c)| !(c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')))
+            .map_or(0, |(idx, c)| idx + c.len_utf8());
         out.push_str(&rest[..scheme_start]);
         let after_scheme = &rest[scheme_start..];
         let token_end = after_scheme
