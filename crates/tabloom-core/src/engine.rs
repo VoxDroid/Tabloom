@@ -1488,9 +1488,7 @@ mod tests {
             let _ = done_tx.send(());
         });
         let _ = done_rx.await;
-        while !finished_handle.is_finished() {
-            tokio::task::yield_now().await;
-        }
+        tokio::task::yield_now().await;
         let remaining = Arc::new(AtomicUsize::new(1));
         let notify = Arc::new(Notify::new());
         *lock_unpoisoned(&eng.active_run) = Some(Arc::new(ActiveRun {
@@ -1646,6 +1644,80 @@ mod tests {
         assert_ne!(res, CycleOutcome::Stopped);
         assert!(format!("{res:?}").contains("200"));
         assert!(format!("{:?}", CycleOutcome::Stopped).contains("Stopped"));
+        // 5b. run_worker_loop receiving ControlSignal::Stop mid-HTTP-request hits CycleOutcome::Stopped
+        let stop_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let stop_addr = stop_listener.local_addr().unwrap();
+        let (acc_tx, acc_rx) = tokio::sync::oneshot::channel::<()>();
+        let (rel_tx, rel_rx) = tokio::sync::oneshot::channel::<()>();
+        let stop_srv = tokio::spawn(async move {
+            let (sock, _) = stop_listener.accept().await.unwrap();
+            drop(sock);
+            let _ = acc_tx.send(());
+            let _ = rel_rx.await;
+        });
+        let stop_prof = Arc::new(JobProfile {
+            urls: vec![format!("http://{stop_addr}/slow")],
+            concurrency: 1,
+            iterations: 0,
+            timing: crate::TimingConfig {
+                interval_ms: 0,
+                jitter_ms: 0,
+                timeout_ms: 5_000,
+            },
+            ..Default::default()
+        });
+        let stop_wref = Arc::new(Mutex::new(vec![WorkerSnapshot {
+            worker_id: 0,
+            status: WorkerStatus::Running,
+            url: format!("http://{stop_addr}/slow"),
+            cycle: 0,
+            target_iterations: 0,
+            last_status_code: None,
+            avg_latency_ms: 0.0,
+            errors: 0,
+            proxy_used: None,
+        }]));
+        let (stop_tx, stop_rx) = watch::channel(ControlSignal::Run);
+        let stop_pool = Arc::new(HttpClientPool::new(5_000, 2, &[]).unwrap());
+        let stop_gate = Arc::new(Semaphore::new(2));
+        let stop_wref_c = Arc::clone(&stop_wref);
+        let worker_task = tokio::spawn(async move {
+            run_worker_loop(
+                0,
+                stop_prof,
+                stop_wref_c,
+                LogBuffer::new(16),
+                None,
+                stop_rx,
+                stop_pool,
+                stop_gate,
+            )
+            .await;
+        });
+        let _ = acc_rx.await;
+        let _ = stop_tx.send(ControlSignal::Stop);
+        worker_task.await.unwrap();
+        let _ = rel_tx.send(());
+        let _ = stop_srv.await;
+        assert_eq!(stop_wref.lock().unwrap()[0].status, WorkerStatus::Stopped);
+
+        // 6. Semaphore permit acquisition times out under cycle_deadline
+        let zero_gate = Semaphore::new(0);
+        let gate_err = execute_http_turbo_step(
+            &ok_pool,
+            None,
+            &zero_gate,
+            &mut rx_p,
+            0,
+            0,
+            "http://127.0.0.1:9/",
+            None,
+            10,
+        )
+        .await
+        .unwrap_err();
+        assert!(gate_err.to_string().contains("cycle deadline exceeded"));
+
         drop(tx_p);
         let _ = pause_task.await;
         let _ = srv.await;

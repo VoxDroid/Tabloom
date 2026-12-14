@@ -359,7 +359,8 @@ mod tests {
         // Oversized save rejected (> MAX_SETTINGS_JSON_BYTES)
         let mut oversized = AppSettings::default();
         oversized.profiles[0].urls = vec!["https://example.com/".to_string(); 120_000];
-        assert!(validate_and_persist_settings(Some(&path), &oversized).is_err());
+        let oversized_err = persist_settings_to_path(Some(&path), &oversized).unwrap_err();
+        assert!(oversized_err.contains("exceeds maximum size"));
 
         // Oversized import rejected
         let huge = " ".repeat(MAX_SETTINGS_JSON_BYTES + 1);
@@ -367,8 +368,7 @@ mod tests {
 
         // Legacy v1 import works and persists
         let legacy = r#"{"theme": 4, "language": 1, "url": "https://example.com"}"#;
-        let migrated =
-            parse_and_persist_import(Some(&path), legacy, true).expect("legacy migrate");
+        let migrated = parse_and_persist_import(Some(&path), legacy, true).expect("legacy migrate");
         assert_eq!(migrated.theme, tabloom_core::ThemeId::SoftPink);
         assert_eq!(migrated.language, tabloom_core::Language::Ja);
 

@@ -53,14 +53,22 @@ fn extract_active_profile(settings: AppSettings) -> Result<JobProfile, String> {
 
 #[cfg(unix)]
 async fn wait_for_shutdown_signal() -> u8 {
+    use std::future::Future;
+    use std::pin::pin;
+    use std::task::Poll;
     use tokio::signal::unix::{signal, SignalKind};
-    let Ok(mut sigterm) = signal(SignalKind::terminate()) else {
-        return 130;
-    };
-    tokio::select! {
-        _ = tokio::signal::ctrl_c() => 130,
-        _ = sigterm.recv() => 143,
-    }
+    let mut sigterm = signal(SignalKind::terminate()).expect("failed to install SIGTERM handler");
+    let mut ctrl_c = pin!(tokio::signal::ctrl_c());
+    std::future::poll_fn(|cx| {
+        if ctrl_c.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(130);
+        }
+        if sigterm.poll_recv(cx).is_ready() {
+            return Poll::Ready(143);
+        }
+        Poll::Pending
+    })
+    .await
 }
 
 #[cfg(not(unix))]

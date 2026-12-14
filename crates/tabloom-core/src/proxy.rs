@@ -8,15 +8,15 @@ use crate::error::{Result, TabloomError};
 /// Redact any embedded `user:pass@` credentials from a URL or proxy string before logging or display.
 pub fn redact_url_credentials(raw: &str) -> String {
     let trimmed = raw.trim();
-    if let Ok(mut parsed) = Url::parse(trimmed) {
-        if !parsed.username().is_empty() || parsed.password().is_some() {
-            let _ = parsed.set_username("***");
-            let _ = parsed.set_password(None);
-            return parsed.to_string();
-        }
-        return trimmed.to_string();
-    }
     if let Some((scheme, after_scheme)) = trimmed.split_once("://") {
+        if let Ok(mut parsed) = Url::parse(trimmed) {
+            if !parsed.username().is_empty() || parsed.password().is_some() {
+                let _ = parsed.set_username("***");
+                let _ = parsed.set_password(None);
+                return parsed.to_string();
+            }
+            return trimmed.to_string();
+        }
         let auth_end = after_scheme
             .find(['/', '?', '#'])
             .unwrap_or(after_scheme.len());

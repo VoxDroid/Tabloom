@@ -1495,6 +1495,10 @@ async fn test_round2_redaction_validation_and_lifecycle_hardening() {
     };
     assert!(bad_assert.validate().is_err());
 
+    let mut ok_extra = JobProfile::default();
+    ok_extra.browser_flags.extra_args = vec!["--disable-gpu".into()];
+    assert!(ok_extra.validate().is_ok());
+
     let mut bad_extra = JobProfile::default();
     bad_extra.browser_flags.extra_args = vec!["--flag\r\n".into()];
     assert!(bad_extra.validate().is_err());
@@ -1544,4 +1548,36 @@ async fn test_round2_redaction_validation_and_lifecycle_hardening() {
     eng.stop().await.unwrap();
     waiter.await.unwrap();
     assert!(!eng.is_running());
+
+    // 6. Deterministic stop while HTTP worker is mid-request -> hits CycleOutcome::Stopped branch
+    let hang_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hang_addr = hang_listener.local_addr().unwrap();
+    let (accepted_tx, accepted_rx) = tokio::sync::oneshot::channel::<()>();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+    let hang_srv = tokio::spawn(async move {
+        if let Ok((sock, _)) = hang_listener.accept().await {
+            drop(sock);
+            let _ = accepted_tx.send(());
+            let _ = release_rx.await;
+        }
+    });
+    let stop_eng = TabloomEngine::new(32);
+    stop_eng
+        .start(JobProfile {
+            urls: vec![format!("http://{hang_addr}/slow")],
+            concurrency: 1,
+            iterations: 0,
+            timing: TimingConfig {
+                interval_ms: 0,
+                jitter_ms: 0,
+                timeout_ms: 5_000,
+            },
+            ..Default::default()
+        })
+        .unwrap();
+    let _ = accepted_rx.await;
+    stop_eng.stop().await.unwrap();
+    let _ = release_tx.send(());
+    let _ = hang_srv.await;
+    assert_eq!(stop_eng.snapshot().workers[0].status, WorkerStatus::Stopped);
 }

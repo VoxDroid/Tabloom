@@ -307,10 +307,11 @@ mod tests {
         // 3. Zero timeout on send -> triggers `send timed out on ...`
         let listener3 = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr3 = listener3.local_addr().unwrap();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
         let server3 = tokio::spawn(async move {
             let (stream, _) = listener3.accept().await.unwrap();
             let _ws = accept_async(stream).await.unwrap();
-            tokio::time::sleep(Duration::from_millis(200)).await;
+            let _ = done_rx.await;
         });
         let (mut ws3, _) = connect_async(format!("ws://{addr3}")).await.unwrap();
         let big_payload = "x".repeat(64 * 1024);
@@ -324,13 +325,13 @@ mod tests {
             )
             .await
             {
-                if e.to_string().contains("send timed out on Page.navigate") {
-                    timed_out = true;
-                    break;
-                }
+                assert!(e.to_string().contains("send timed out on Page.navigate"));
+                timed_out = true;
+                break;
             }
         }
         assert!(timed_out, "expected send_cdp_text timeout");
-        server3.abort();
+        let _ = done_tx.send(());
+        server3.await.unwrap();
     }
 }

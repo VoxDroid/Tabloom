@@ -24,6 +24,9 @@ fn test_cli_binary_success_help_version_and_error_exit_codes() {
     assert!(ver.status.success());
     assert!(String::from_utf8_lossy(&ver.stdout).contains("tabloom-cli"));
 
+    let empty_run = Command::new(bin).arg("run").output().unwrap();
+    assert!(!empty_run.status.success());
+
     let fail = Command::new(bin)
         .arg("nonexistent-command")
         .output()
