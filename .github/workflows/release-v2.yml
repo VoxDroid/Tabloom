@@ -90,6 +90,21 @@ jobs:
         run: |
           npx --yes @tauri-apps/cli@2 android init --ci
           cp -r src-tauri/icons/android/* src-tauri/gen/android/app/src/main/res/ || true
+          python3 - <<'PY'
+          from pathlib import Path
+          manifest_path = Path("src-tauri/gen/android/app/src/main/AndroidManifest.xml")
+          xml = manifest_path.read_text(encoding="utf-8")
+          for perm in (
+              '<uses-permission android:name="android.permission.INTERNET" />',
+              '<uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />',
+          ):
+              if perm not in xml:
+                  xml = xml.replace("<application", f"    {perm}\n    <application", 1)
+          if 'android:usesCleartextTraffic=' not in xml:
+              xml = xml.replace("<application", '<application android:usesCleartextTraffic="true"', 1)
+          manifest_path.write_text(xml, encoding="utf-8")
+          print("Patched AndroidManifest.xml:\n" + xml)
+          PY
           MAIN_ACTIVITY="src-tauri/gen/android/app/src/main/java/dev/voxdroid/tabloom/MainActivity.kt"
           cat <<'KOTLIN' > "$MAIN_ACTIVITY"
           package dev.voxdroid.tabloom
