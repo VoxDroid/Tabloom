@@ -25,7 +25,7 @@ const DEFAULT_USER_AGENT: &str = "Mozilla/5.0 (Linux; Android 14; Mobile) AppleW
 const DEFAULT_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Tabloom/2.0";
 
 #[cfg(target_os = "android")]
-const MAX_IN_FLIGHT_SOCKETS: usize = 64;
+const MAX_IN_FLIGHT_SOCKETS: usize = 32;
 #[cfg(not(target_os = "android"))]
 const MAX_IN_FLIGHT_SOCKETS: usize = 512;
 
@@ -55,6 +55,7 @@ const MAX_BODY_DRAIN_BYTES: usize = 128 * 1024;
 const MAX_BODY_DRAIN_BYTES: usize = 256 * 1024;
 const BODY_DRAIN_TIMEOUT_MS: u64 = 300;
 const GRACEFUL_STOP_MS: u64 = 300;
+const STOP_DRAIN_CAP_MS: u64 = 2_500;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -275,12 +276,14 @@ impl reqwest::dns::Resolve for CachedDnsResolver {
 /// H2 stream contention at 500x+) and a fresh-socket HTTP/1.1 fallback client used on retries.
 struct HttpClientPair {
     primaries: Vec<reqwest::Client>,
+    shard_warmed: Vec<AtomicBool>,
+    shard_warmup_locks: Vec<AsyncMutex<()>>,
     fallback_http1: reqwest::Client,
 }
 
 impl HttpClientPair {
-    fn primary_for(&self, worker_id: usize) -> &reqwest::Client {
-        &self.primaries[worker_id % self.primaries.len()]
+    fn primary_index_for(&self, worker_id: usize) -> usize {
+        worker_id % self.primaries.len()
     }
 }
 
@@ -309,9 +312,8 @@ impl HttpClientPool {
         let pool_max = concurrency.clamp(1, MAX_IDLE_PER_HOST);
         let shards = concurrency.clamp(1, MAX_CLIENT_SHARDS);
         let direct = if proxy_urls.is_empty() {
-            Some(build_client_pair(
-                timeout_ms, pool_max, shards, None, resolver,
-            )?)
+            let pair = build_client_pair(timeout_ms, pool_max, shards, None, resolver)?;
+            Some(pair)
         } else {
             None
         };
@@ -358,6 +360,7 @@ pub struct TabloomEngine {
     active_run: Mutex<Option<Arc<ActiveRun>>>,
     dns_resolver: Arc<CachedDnsResolver>,
     cached_http_pool: Mutex<Option<(HttpPoolKey, Arc<HttpClientPool>)>>,
+    in_flight_gate: Arc<Semaphore>,
 }
 
 impl TabloomEngine {
@@ -372,6 +375,7 @@ impl TabloomEngine {
                 DNS_CACHE_TTL_SECS,
             ))),
             cached_http_pool: Mutex::new(None),
+            in_flight_gate: Arc::new(Semaphore::new(MAX_IN_FLIGHT_SOCKETS)),
         }
     }
 
@@ -473,9 +477,7 @@ impl TabloomEngine {
             ),
         );
 
-        let in_flight_gate = Arc::new(Semaphore::new(
-            shared_profile.concurrency.clamp(1, MAX_IN_FLIGHT_SOCKETS),
-        ));
+        let in_flight_gate = Arc::clone(&self.in_flight_gate);
 
         let remaining_workers = Arc::new(AtomicUsize::new(shared_profile.concurrency));
         let done_notify = Arc::new(Notify::new());
@@ -620,13 +622,16 @@ impl TabloomEngine {
 
         let handles = std::mem::take(&mut *lock_unpoisoned(&run.handles));
         if graceful_timeout {
-            for h in &handles {
-                h.abort();
+            // Let in-flight HTTP/2 requests finish cleanly in the background within STOP_DRAIN_CAP_MS
+            // instead of aborting all streams at once (avoids RST_STREAM storms and preserves the warm pool).
+            tokio::spawn(reap_straggler_handles(
+                handles,
+                Duration::from_millis(STOP_DRAIN_CAP_MS),
+            ));
+        } else {
+            for h in handles {
+                let _ = h.await;
             }
-            *lock_unpoisoned(&self.cached_http_pool) = None;
-        }
-        for h in handles {
-            let _ = h.await;
         }
         {
             let mut wguard = lock_unpoisoned(&run.workers_ref);
@@ -878,9 +883,13 @@ fn build_client_pair(
             false,
         )?);
     }
+    let shard_warmed = (0..shard_count).map(|_| AtomicBool::new(false)).collect();
+    let shard_warmup_locks = (0..shard_count).map(|_| AsyncMutex::new(())).collect();
     let fallback_http1 = build_http_client(timeout_ms, 0, proxy_url, resolver, true)?;
     Ok(HttpClientPair {
         primaries,
+        shard_warmed,
+        shard_warmup_locks,
         fallback_http1,
     })
 }
@@ -898,7 +907,7 @@ fn build_http_client(
     resolver: &Arc<CachedDnsResolver>,
     http1_only: bool,
 ) -> Result<reqwest::Client> {
-    let connect_ms = timeout_ms.min(10_000);
+    let connect_ms = timeout_ms.min(5_000);
     let mut builder = reqwest::Client::builder()
         .dns_resolver(Arc::clone(resolver))
         .connect_timeout(Duration::from_millis(connect_ms))
@@ -1134,6 +1143,99 @@ async fn execute_http_turbo_step(
     .await
 }
 
+async fn reap_straggler_handles(handles: Vec<JoinHandle<()>>, cap: Duration) {
+    let deadline = TokioInstant::now() + cap;
+    for h in handles {
+        if h.is_finished() {
+            let _ = h.await;
+            continue;
+        }
+        let abort_handle = h.abort_handle();
+        if timeout_at(deadline, h).await.is_err() {
+            abort_handle.abort();
+        }
+    }
+}
+
+async fn acquire_warmup_or_stop<'a>(
+    lock: &'a AsyncMutex<()>,
+    warmed: &AtomicBool,
+    rx: &mut watch::Receiver<ControlSignal>,
+) -> Option<Option<tokio::sync::MutexGuard<'a, ()>>> {
+    if warmed.load(Ordering::Acquire) {
+        return Some(None);
+    }
+    let mut lock_fut = Box::pin(lock.lock());
+    loop {
+        if *rx.borrow_and_update() == ControlSignal::Stop {
+            return None;
+        }
+        let step = {
+            let mut changed_fut = Box::pin(rx.changed());
+            std::future::poll_fn(|cx| {
+                if let Poll::Ready(guard) = lock_fut.as_mut().poll(cx) {
+                    return Poll::Ready(Ok(guard));
+                }
+                if let Poll::Ready(res) = changed_fut.as_mut().poll(cx) {
+                    return Poll::Ready(Err(res));
+                }
+                Poll::Pending
+            })
+            .await
+        };
+        match step {
+            Ok(guard) => {
+                if warmed.load(Ordering::Acquire) {
+                    return Some(None);
+                }
+                return Some(Some(guard));
+            }
+            Err(Ok(())) => continue,
+            Err(Err(_)) => return None,
+        }
+    }
+}
+
+enum SendWithGrace {
+    Response(std::result::Result<reqwest::Response, reqwest::Error>, bool),
+    StoppedOnTimeout,
+}
+
+async fn send_with_stop_grace(
+    mut send_fut: std::pin::Pin<
+        Box<dyn Future<Output = std::result::Result<reqwest::Response, reqwest::Error>> + Send>,
+    >,
+    rx: &mut watch::Receiver<ControlSignal>,
+    stop_drain_cap: Duration,
+) -> SendWithGrace {
+    loop {
+        if *rx.borrow_and_update() == ControlSignal::Stop {
+            return match timeout_at(TokioInstant::now() + stop_drain_cap, send_fut).await {
+                Ok(res) => SendWithGrace::Response(res, true),
+                Err(_) => SendWithGrace::StoppedOnTimeout,
+            };
+        }
+        let step = {
+            let mut changed_fut = Box::pin(rx.changed());
+            std::future::poll_fn(|cx| {
+                if let Poll::Ready(res) = send_fut.as_mut().poll(cx) {
+                    return Poll::Ready(Ok(res));
+                }
+                if let Poll::Ready(res) = changed_fut.as_mut().poll(cx) {
+                    return Poll::Ready(Err(res));
+                }
+                Poll::Pending
+            })
+            .await
+        };
+        match step {
+            Ok(res) => return SendWithGrace::Response(res, false),
+            Err(Ok(())) => continue,
+            Err(Err(_)) => return SendWithGrace::StoppedOnTimeout,
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn execute_http_cycle(
     pair: &HttpClientPair,
@@ -1151,27 +1253,67 @@ async fn execute_http_cycle(
     let mut attempt: u32 = 0;
 
     loop {
+        if *rx.borrow_and_update() == ControlSignal::Stop {
+            return Ok(CycleOutcome::Stopped);
+        }
+
+        // Attempts 0..2 use sharded pooled HTTP/2+HTTP/1.1 clients; retries >= 2 fall back
+        // to a fresh HTTP/1.1 socket.
+        let primary_shard = if attempt < 2 {
+            Some(pair.primary_index_for(worker_id.wrapping_add(attempt as usize)))
+        } else {
+            None
+        };
+
+        let mut warmup_guard = if let Some(shard_idx) = primary_shard {
+            let Some(guard) = acquire_warmup_or_stop(
+                &pair.shard_warmup_locks[shard_idx],
+                &pair.shard_warmed[shard_idx],
+                rx,
+            )
+            .await
+            else {
+                return Ok(CycleOutcome::Stopped);
+            };
+            guard
+        } else {
+            None
+        };
+
         let permit_deadline = TokioInstant::now() + permit_wait;
         let Some(_permit) = acquire_permit_or_stop(gate, rx, permit_deadline).await? else {
             return Ok(CycleOutcome::Stopped);
         };
 
         let req_started = Instant::now();
-        let attempt_res: std::result::Result<u16, reqwest::Error> = {
-            // Attempts 0..2 use sharded pooled HTTP/2+HTTP/1.1 clients; retries >= 2 fall back
-            // to a fresh HTTP/1.1 socket.
-            let client = if attempt < 2 {
-                pair.primary_for(worker_id.wrapping_add(attempt as usize))
-            } else {
-                &pair.fallback_http1
+        let (attempt_res, stopped_during_send): (std::result::Result<u16, reqwest::Error>, bool) = {
+            let client = match primary_shard {
+                Some(shard_idx) => &pair.primaries[shard_idx],
+                None => &pair.fallback_http1,
             };
             let req_timeout = attempt_timeout(active_budget, attempt);
             let mut req = client.get(url).timeout(req_timeout);
             if let Some(ua) = user_agent {
                 req = req.header(reqwest::header::USER_AGENT, ua);
             }
-            match req.send().await {
-                Ok(mut resp) => {
+            match send_with_stop_grace(
+                Box::pin(req.send()),
+                rx,
+                Duration::from_millis(STOP_DRAIN_CAP_MS),
+            )
+            .await
+            {
+                SendWithGrace::StoppedOnTimeout => {
+                    drop(warmup_guard);
+                    drop(_permit);
+                    return Ok(CycleOutcome::Stopped);
+                }
+                SendWithGrace::Response(Ok(mut resp), stopped) => {
+                    if let Some(shard_idx) = primary_shard {
+                        if warmup_guard.take().is_some() {
+                            pair.shard_warmed[shard_idx].store(true, Ordering::Release);
+                        }
+                    }
                     let status = resp.status().as_u16();
                     let mut drained: usize = 0;
                     let mut body_err: Option<reqwest::Error> = None;
@@ -1194,15 +1336,22 @@ async fn execute_http_cycle(
                             }
                         }
                     }
-                    match body_err {
+                    let res = match body_err {
                         Some(e) => Err(e),
                         None => Ok(status),
-                    }
+                    };
+                    (res, stopped)
                 }
-                Err(e) => Err(e),
+                SendWithGrace::Response(Err(e), stopped) => {
+                    drop(warmup_guard);
+                    (Err(e), stopped)
+                }
             }
         };
         drop(_permit);
+        if stopped_during_send || *rx.borrow_and_update() == ControlSignal::Stop {
+            return Ok(CycleOutcome::Stopped);
+        }
 
         let attempt_elapsed = req_started.elapsed();
         match attempt_res {
@@ -1213,9 +1362,6 @@ async fn execute_http_cycle(
                 ));
             }
             Err(err) => {
-                if *rx.borrow_and_update() == ControlSignal::Stop {
-                    return Ok(CycleOutcome::Stopped);
-                }
                 active_budget = active_budget.saturating_sub(attempt_elapsed);
                 if attempt < HTTP_MAX_RETRIES
                     && is_retryable_error(&err)
@@ -2039,7 +2185,8 @@ mod tests {
             .unwrap_err();
         assert!(cl_err.to_string().contains("in-flight semaphore closed"));
 
-        // 1b. execute_http_cycle returns CycleOutcome::Stopped when stop is signaled before permit
+        // 1b. execute_http_cycle returns CycleOutcome::Stopped both when Stop is already set
+        //     and when Stop arrives while waiting on the in-flight permit semaphore.
         let pool_stop = HttpClientPool::new_with_resolver(
             2_000,
             4,
@@ -2063,6 +2210,28 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(es_out, CycleOutcome::Stopped);
+
+        let zero_gate_stop = Semaphore::new(0);
+        let (tx_ps2, mut rx_ps2) = watch::channel(ControlSignal::Run);
+        let ps2_task = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            let _ = tx_ps2.send(ControlSignal::Stop);
+        });
+        let es_out2 = execute_http_cycle(
+            pool_stop.pair_for(None).unwrap(),
+            &zero_gate_stop,
+            &mut rx_ps2,
+            0,
+            2,
+            "http://127.0.0.1:1/never",
+            None,
+            2_000,
+            2_000,
+        )
+        .await
+        .unwrap();
+        assert_eq!(es_out2, CycleOutcome::Stopped);
+        ps2_task.await.unwrap();
 
         // 2. Properly-framed keep-alive mock server with tracked connection handles
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2271,7 +2440,105 @@ mod tests {
         });
         assert!(r1.is_ok());
         assert_eq!(r2, Err(TabloomError::NotRunning));
-        assert!(eng_abort.cached_http_pool.lock().unwrap().is_none());
+        // Warm pool is preserved while stragglers drain in the background.
+        assert!(eng_abort.cached_http_pool.lock().unwrap().is_some());
+
+        // 4. Direct coverage for reap_straggler_handles (already-finished, finishes-in-cap, and wedged)
+        let done_h = tokio::spawn(async {});
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let finishing_h = tokio::spawn(async {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        });
+        let wedged_h = tokio::spawn(std::future::pending::<()>());
+        reap_straggler_handles(
+            vec![done_h, finishing_h, wedged_h],
+            Duration::from_millis(40),
+        )
+        .await;
+
+        // 5. Direct coverage for acquire_warmup_or_stop (cold -> warmed, stop while waiting, dropped sender)
+        let w_lock = Arc::new(AsyncMutex::new(()));
+        let w_flag = Arc::new(AtomicBool::new(false));
+        let (_tx_w1, mut rx_w1) = watch::channel(ControlSignal::Run);
+        let held_w = acquire_warmup_or_stop(&w_lock, &w_flag, &mut rx_w1)
+            .await
+            .unwrap()
+            .unwrap();
+        // Second caller waits while Pause arrives, then Stop exits cleanly
+        let (tx_w2, mut rx_w2) = watch::channel(ControlSignal::Run);
+        let w_lock2 = Arc::clone(&w_lock);
+        let w_flag2 = Arc::clone(&w_flag);
+        let stop_waiter = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            let _ = tx_w2.send(ControlSignal::Pause);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            let _ = tx_w2.send(ControlSignal::Stop);
+        });
+        assert!(acquire_warmup_or_stop(&w_lock2, &w_flag2, &mut rx_w2)
+            .await
+            .is_none());
+        stop_waiter.await.unwrap();
+        // Third caller exits cleanly when sender is dropped while waiting
+        let (tx_w3, mut rx_w3) = watch::channel(ControlSignal::Run);
+        let drop_waiter = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            drop(tx_w3);
+        });
+        assert!(acquire_warmup_or_stop(&w_lock, &w_flag, &mut rx_w3)
+            .await
+            .is_none());
+        drop_waiter.await.unwrap();
+        // Fourth caller wakes up after first marks warmed = true and returns Some(None)
+        let (_tx_w4, mut rx_w4) = watch::channel(ControlSignal::Run);
+        let (wait_res, ()) = tokio::join!(
+            acquire_warmup_or_stop(&w_lock, &w_flag, &mut rx_w4),
+            async {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+                w_flag.store(true, Ordering::Release);
+                drop(held_w);
+            }
+        );
+        assert!(wait_res.unwrap().is_none());
+        // Fast-path when already warmed
+        assert!(acquire_warmup_or_stop(&w_lock, &w_flag, &mut rx_w4)
+            .await
+            .unwrap()
+            .is_none());
+
+        // 6. Direct coverage for send_with_stop_grace (Pause ignored, Stop+timeout, dropped sender)
+        let (tx_sg1, mut rx_sg1) = watch::channel(ControlSignal::Run);
+        let sg1_sig = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            let _ = tx_sg1.send(ControlSignal::Pause);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            let _ = tx_sg1.send(ControlSignal::Stop);
+        });
+        let sg1_res = send_with_stop_grace(
+            Box::pin(std::future::pending::<
+                std::result::Result<reqwest::Response, reqwest::Error>,
+            >()),
+            &mut rx_sg1,
+            Duration::from_millis(15),
+        )
+        .await;
+        assert!(matches!(sg1_res, SendWithGrace::StoppedOnTimeout));
+        sg1_sig.await.unwrap();
+
+        let (tx_sg2, mut rx_sg2) = watch::channel(ControlSignal::Run);
+        let sg2_sig = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            drop(tx_sg2);
+        });
+        let sg2_res = send_with_stop_grace(
+            Box::pin(std::future::pending::<
+                std::result::Result<reqwest::Response, reqwest::Error>,
+            >()),
+            &mut rx_sg2,
+            Duration::from_millis(15),
+        )
+        .await;
+        assert!(matches!(sg2_res, SendWithGrace::StoppedOnTimeout));
+        sg2_sig.await.unwrap();
     }
 
     #[tokio::test]
@@ -2433,5 +2700,56 @@ mod tests {
         .unwrap();
         assert_eq!(stop_on_err, CycleOutcome::Stopped);
         drop_srv.await.unwrap();
+
+        // 6. execute_http_cycle stops cleanly if Stop arrives while waiting on shard warmup lock
+        let cold_pair = build_client_pair(1_000, 4, 1, None, &resolver).unwrap();
+        let _hold_warm = cold_pair.shard_warmup_locks[0].lock().await;
+        let (tx_ws, mut rx_ws) = watch::channel(ControlSignal::Run);
+        let ws_sig = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            let _ = tx_ws.send(ControlSignal::Stop);
+        });
+        let ws_out = execute_http_cycle(
+            &cold_pair,
+            &gate,
+            &mut rx_ws,
+            0,
+            4,
+            "http://127.0.0.1:1/never",
+            None,
+            1_000,
+            1_000,
+        )
+        .await
+        .unwrap();
+        assert_eq!(ws_out, CycleOutcome::Stopped);
+        ws_sig.await.unwrap();
+        drop(_hold_warm);
+
+        // 7. execute_http_cycle stops cleanly when Stop arrives during an in-flight request whose
+        //    sender is dropped (hitting SendWithGrace::StoppedOnTimeout inside execute_http_cycle)
+        let hang_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hang_addr = hang_listener.local_addr().unwrap();
+        let (tx_hd, mut rx_hd) = watch::channel(ControlSignal::Run);
+        let hang_srv = tokio::spawn(async move {
+            let (_sock, _) = hang_listener.accept().await.unwrap();
+            drop(tx_hd);
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        });
+        let hd_out = execute_http_cycle(
+            &pair,
+            &gate,
+            &mut rx_hd,
+            0,
+            5,
+            &format!("http://{hang_addr}/hang"),
+            None,
+            1_000,
+            1_000,
+        )
+        .await
+        .unwrap();
+        assert_eq!(hd_out, CycleOutcome::Stopped);
+        hang_srv.await.unwrap();
     }
 }
