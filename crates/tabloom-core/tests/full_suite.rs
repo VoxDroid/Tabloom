@@ -1021,7 +1021,7 @@ async fn test_500_concurrent_http_turbo_workers_stress() {
     let engine = TabloomEngine::new(512);
     let prof = JobProfile {
         urls: vec![format!("http://{addr}/")],
-        concurrency: 500,
+        concurrency: 520,
         iterations: 2,
         engine_mode: EngineMode::HttpTurbo,
         timing: TimingConfig {
@@ -1034,8 +1034,8 @@ async fn test_500_concurrent_http_turbo_workers_stress() {
     engine.start(prof).unwrap();
     engine.wait_for_completion().await;
     let snap = engine.snapshot();
-    assert_eq!(snap.total_workers, 500);
-    assert_eq!(snap.completed_cycles, 1_000);
+    assert_eq!(snap.total_workers, 520);
+    assert_eq!(snap.completed_cycles, 1_040);
     assert_eq!(snap.total_errors, 0);
     srv.abort();
 }
