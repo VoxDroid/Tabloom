@@ -71,6 +71,7 @@
   let actionBusy = $state(false);
   let disposed = false;
   let pollSeq = 0;
+  let lastTelemetryAt = 0;
   let saveTimer: ReturnType<typeof setTimeout> | null = null;
   let saveChain: Promise<void> = Promise.resolve();
 
@@ -147,23 +148,36 @@
     void enqueueSave();
   }
 
-  async function refreshState() {
+  async function refreshState(forceAll = false) {
     const seq = ++pollSeq;
+    const now = Date.now();
+    const fetchTelemetry =
+      forceAll ||
+      ((activeTab === "deck" || activeTab === "telemetry") &&
+        now - lastTelemetryAt >= 2400);
+    const fetchLogs = forceAll || activeTab === "logs";
     try {
-      const [nextSnap, [m, dec], nextLogs] = await Promise.all([
+      const [nextSnap, telResult, nextLogs] = await Promise.all([
         api.getEngineSnapshot(),
-        api.getTelemetry(settings.guardrails),
-        api.getLogs(
-          logFilter === "ALL" ? null : logFilter,
-          null,
-          logSearch.trim() || null,
-        ),
+        fetchTelemetry ? api.getTelemetry(settings.guardrails) : Promise.resolve(null),
+        fetchLogs
+          ? api.getLogs(
+              logFilter === "ALL" ? null : logFilter,
+              null,
+              logSearch.trim() || null,
+            )
+          : Promise.resolve(null),
       ]);
       if (disposed || seq !== pollSeq) return;
       snapshot = nextSnap;
-      metrics = m;
-      throttle = dec;
-      logs = nextLogs;
+      if (telResult !== null) {
+        metrics = telResult[0];
+        throttle = telResult[1];
+        lastTelemetryAt = now;
+      }
+      if (nextLogs !== null) {
+        logs = nextLogs;
+      }
     } catch (e) {
       if (!disposed) {
         statusBanner = { kind: "error", text: String(e) };
@@ -173,7 +187,17 @@
 
   onMount(() => {
     disposed = false;
-    let timer: ReturnType<typeof setInterval> | null = null;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+
+    const scheduleNextPoll = () => {
+      if (disposed) return;
+      timer = setTimeout(() => {
+        void (async () => {
+          await refreshState();
+          scheduleNextPoll();
+        })();
+      }, 800);
+    };
 
     void (async () => {
       try {
@@ -185,23 +209,19 @@
         platformCaps = caps;
         settings = loadedSettings;
         syncedProfileId = "";
-        await refreshState();
+        await refreshState(true);
       } catch (e) {
         if (!disposed) {
           statusBanner = { kind: "error", text: String(e) };
         }
       }
-      if (!disposed) {
-        timer = setInterval(() => {
-          void refreshState();
-        }, 900);
-      }
+      scheduleNextPoll();
     })();
 
     return () => {
       disposed = true;
       if (timer !== null) {
-        clearInterval(timer);
+        clearTimeout(timer);
       }
       if (saveTimer !== null) {
         clearTimeout(saveTimer);
@@ -357,7 +377,12 @@
           class="nav-btn"
           class:active={activeTab === item.id}
           aria-current={activeTab === item.id ? "page" : undefined}
-          onclick={() => (activeTab = item.id)}
+          onclick={() => {
+            activeTab = item.id;
+            if (item.id === "logs" || item.id === "telemetry") {
+              void refreshState(true);
+            }
+          }}
         >
           <img src={BLENDER_ICONS[item.icon]} alt="" />
           <span>{item.label()}</span>

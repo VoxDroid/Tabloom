@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::task::Poll;
 use std::time::{Duration, Instant};
 
-use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, ACCEPT_LANGUAGE};
+use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, ACCEPT_ENCODING, ACCEPT_LANGUAGE};
 use serde::{Deserialize, Serialize};
 use tokio::sync::{watch, Mutex as AsyncMutex, Notify, Semaphore};
 use tokio::task::JoinHandle;
@@ -25,14 +25,21 @@ const DEFAULT_USER_AGENT: &str = "Mozilla/5.0 (Linux; Android 14; Mobile) AppleW
 const DEFAULT_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Tabloom/2.0";
 
 #[cfg(target_os = "android")]
-const MAX_IN_FLIGHT_SOCKETS: usize = 48;
+const MAX_IN_FLIGHT_SOCKETS: usize = 256;
 #[cfg(not(target_os = "android"))]
-const MAX_IN_FLIGHT_SOCKETS: usize = 192;
+const MAX_IN_FLIGHT_SOCKETS: usize = 512;
 
 #[cfg(target_os = "android")]
-const MAX_IDLE_PER_HOST: usize = 16;
-#[cfg(not(target_os = "android"))]
 const MAX_IDLE_PER_HOST: usize = 64;
+#[cfg(not(target_os = "android"))]
+const MAX_IDLE_PER_HOST: usize = 128;
+
+#[cfg(target_os = "android")]
+const MAX_CLIENT_SHARDS: usize = 4;
+#[cfg(not(target_os = "android"))]
+const MAX_CLIENT_SHARDS: usize = 8;
+
+const MIN_RETRY_BUDGET_MS: u64 = 25;
 
 const DNS_CACHE_TTL_SECS: u64 = 120;
 const DNS_STALE_GRACE_SECS: u64 = 10;
@@ -257,14 +264,20 @@ impl reqwest::dns::Resolve for CachedDnsResolver {
     }
 }
 
-/// Paired HTTP clients: a pooled HTTP/2+HTTP/1.1 primary client and a fresh-socket HTTP/1.1
-/// fallback client used automatically on retries when H2 streams or NAT sockets break.
+/// Paired HTTP clients: sharded pooled HTTP/2+HTTP/1.1 primary clients (preventing single-socket
+/// H2 stream contention at 500x+) and a fresh-socket HTTP/1.1 fallback client used on retries.
 struct HttpClientPair {
-    primary: reqwest::Client,
+    primaries: Vec<reqwest::Client>,
     fallback_http1: reqwest::Client,
 }
 
-type HttpPoolKey = (u64, usize, Vec<String>);
+impl HttpClientPair {
+    fn primary_for(&self, worker_id: usize) -> &reqwest::Client {
+        &self.primaries[worker_id % self.primaries.len()]
+    }
+}
+
+type HttpPoolKey = (u64, usize, usize, Vec<String>);
 
 /// Reusable pooled HTTP clients (direct or pre-built per-proxy pairs) sharing a cached DNS resolver.
 struct HttpClientPool {
@@ -287,17 +300,27 @@ impl HttpClientPool {
         resolver: &Arc<CachedDnsResolver>,
     ) -> Result<Self> {
         let pool_max = concurrency.clamp(1, MAX_IDLE_PER_HOST);
+        let shards = concurrency.clamp(1, MAX_CLIENT_SHARDS);
         let direct = if proxy_urls.is_empty() {
-            Some(build_client_pair(timeout_ms, pool_max, None, resolver)?)
+            Some(build_client_pair(
+                timeout_ms, pool_max, shards, None, resolver,
+            )?)
         } else {
             None
         };
         let mut proxies = HashMap::new();
-        let per_proxy_pool = (pool_max / proxy_urls.len().max(1)).clamp(1, MAX_IDLE_PER_HOST);
+        let proxy_count = proxy_urls.len().max(1);
+        let per_proxy_pool = (pool_max / proxy_count).clamp(1, MAX_IDLE_PER_HOST);
+        let per_proxy_shards = (shards / proxy_count).max(1);
         for p in proxy_urls {
             if !proxies.contains_key(p) {
-                let pair =
-                    build_client_pair(timeout_ms, per_proxy_pool, Some(p.as_str()), resolver)?;
+                let pair = build_client_pair(
+                    timeout_ms,
+                    per_proxy_pool,
+                    per_proxy_shards,
+                    Some(p.as_str()),
+                    resolver,
+                )?;
                 proxies.insert(p.clone(), pair);
             }
         }
@@ -354,6 +377,7 @@ impl TabloomEngine {
         let key: HttpPoolKey = (
             timeout_ms,
             concurrency.clamp(1, MAX_IDLE_PER_HOST),
+            concurrency.clamp(1, MAX_CLIENT_SHARDS),
             proxy_urls.to_vec(),
         );
         if let Some((cached_key, cached_pool)) = lock_unpoisoned(&self.cached_http_pool).as_ref() {
@@ -723,7 +747,11 @@ async fn run_worker_loop(
         let step_result: Result<CycleOutcome> = match prof.engine_mode {
             EngineMode::HttpTurbo => {
                 let queue_slots = prof.concurrency.div_ceil(MAX_IN_FLIGHT_SOCKETS).max(1) as u64;
-                let permit_timeout_ms = prof.timing.timeout_ms.saturating_mul(queue_slots).max(1);
+                let permit_timeout_ms = prof
+                    .timing
+                    .timeout_ms
+                    .saturating_mul(queue_slots.saturating_mul(2))
+                    .max(1);
                 execute_http_turbo_step(
                     &pool_ref,
                     proxy_str.as_deref(),
@@ -810,19 +838,34 @@ fn default_headers() -> HeaderMap {
         HeaderValue::from_static("text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"),
     );
     headers.insert(ACCEPT_LANGUAGE, HeaderValue::from_static("en-US,en;q=0.9"));
+    // Request compressed responses on the wire while disabling client-side decompression so
+    // HttpTurbo drains compact wire bytes without burning mobile CPU on discarded HTML bodies.
+    headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("gzip, br"));
     headers
 }
 
 fn build_client_pair(
     timeout_ms: u64,
     pool_max: usize,
+    shards: usize,
     proxy_url: Option<&str>,
     resolver: &Arc<CachedDnsResolver>,
 ) -> Result<HttpClientPair> {
-    let primary = build_http_client(timeout_ms, pool_max, proxy_url, resolver, false)?;
+    let shard_count = shards.clamp(1, MAX_CLIENT_SHARDS);
+    let per_shard_pool = pool_max.div_ceil(shard_count).max(1);
+    let mut primaries = Vec::with_capacity(shard_count);
+    for _ in 0..shard_count {
+        primaries.push(build_http_client(
+            timeout_ms,
+            per_shard_pool,
+            proxy_url,
+            resolver,
+            false,
+        )?);
+    }
     let fallback_http1 = build_http_client(timeout_ms, 0, proxy_url, resolver, true)?;
     Ok(HttpClientPair {
-        primary,
+        primaries,
         fallback_http1,
     })
 }
@@ -846,9 +889,11 @@ fn build_http_client(
         .connect_timeout(Duration::from_millis(connect_ms))
         .timeout(Duration::from_millis(timeout_ms))
         .pool_max_idle_per_host(pool_max)
-        .pool_idle_timeout(Duration::from_secs(10))
+        .pool_idle_timeout(Duration::from_secs(30))
         .tcp_keepalive(Duration::from_secs(15))
         .tcp_nodelay(true)
+        .no_gzip()
+        .no_brotli()
         .default_headers(default_headers())
         .user_agent(DEFAULT_USER_AGENT);
     if http1_only {
@@ -856,7 +901,7 @@ fn build_http_client(
     } else {
         builder = builder
             .http2_adaptive_window(true)
-            .http2_keep_alive_interval(Some(Duration::from_secs(10)))
+            .http2_keep_alive_interval(Some(Duration::from_secs(15)))
             .http2_keep_alive_timeout(Duration::from_secs(10))
             .http2_keep_alive_while_idle(true);
     }
@@ -940,7 +985,10 @@ fn record_worker_success(
     let mut guard = lock_unpoisoned(workers);
     let w = &mut guard[worker_id];
     w.status = WorkerStatus::Running;
-    w.url = url.to_string();
+    if w.url != url {
+        w.url.clear();
+        w.url.push_str(url);
+    }
     w.cycle = cycle;
     w.last_status_code = code;
     w.avg_latency_ms = (avg_latency_ms * 100.0).round() / 100.0;
@@ -956,7 +1004,10 @@ fn record_worker_error(
 ) {
     let mut guard = lock_unpoisoned(workers);
     let w = &mut guard[worker_id];
-    w.url = url.to_string();
+    if w.url != url {
+        w.url.clear();
+        w.url.push_str(url);
+    }
     w.cycle = cycle;
     w.errors += 1;
     w.status = WorkerStatus::Error;
@@ -1071,34 +1122,26 @@ async fn execute_http_cycle(
     timeout_ms: u64,
     permit_timeout_ms: u64,
 ) -> Result<CycleOutcome> {
-    let mut request_deadline: Option<TokioInstant> = None;
+    let mut active_budget = Duration::from_millis(timeout_ms.max(1));
+    let permit_wait = Duration::from_millis(permit_timeout_ms.max(1));
     let mut attempt: u32 = 0;
 
     loop {
-        let permit_deadline = request_deadline.unwrap_or_else(|| {
-            TokioInstant::now() + Duration::from_millis(permit_timeout_ms.max(1))
-        });
+        let permit_deadline = TokioInstant::now() + permit_wait;
         let Some(_permit) = acquire_permit_or_stop(gate, rx, permit_deadline).await? else {
             return Ok(CycleOutcome::Stopped);
         };
 
-        let cycle_deadline = *request_deadline
-            .get_or_insert_with(|| TokioInstant::now() + Duration::from_millis(timeout_ms.max(1)));
-        let now = TokioInstant::now();
-        if now >= cycle_deadline {
-            return Err(TabloomError::Network("cycle deadline exceeded".to_string()));
-        }
-        let remaining = cycle_deadline.saturating_duration_since(now);
         let req_started = Instant::now();
-
         let attempt_res: std::result::Result<u16, reqwest::Error> = {
-            // Attempts 0..2 use pooled HTTP/2+HTTP/1.1; retries >= 2 fall back to a fresh HTTP/1.1 socket.
+            // Attempts 0..2 use sharded pooled HTTP/2+HTTP/1.1 clients; retries >= 2 fall back
+            // to a fresh HTTP/1.1 socket.
             let client = if attempt < 2 {
-                &pair.primary
+                pair.primary_for(worker_id)
             } else {
                 &pair.fallback_http1
             };
-            let mut req = client.get(url).timeout(remaining);
+            let mut req = client.get(url).timeout(active_budget);
             if let Some(ua) = user_agent {
                 req = req.header(reqwest::header::USER_AGENT, ua);
             }
@@ -1132,17 +1175,27 @@ async fn execute_http_cycle(
         };
         drop(_permit);
 
+        let attempt_elapsed = req_started.elapsed();
         match attempt_res {
             Ok(status) => {
-                let elapsed_ms = req_started.elapsed().as_secs_f64() * 1000.0;
-                return Ok(CycleOutcome::Completed(Some(status), elapsed_ms));
+                return Ok(CycleOutcome::Completed(
+                    Some(status),
+                    attempt_elapsed.as_secs_f64() * 1000.0,
+                ));
             }
             Err(err) => {
-                if attempt < HTTP_MAX_RETRIES && is_retryable_error(&err) {
+                active_budget = active_budget.saturating_sub(attempt_elapsed);
+                if attempt < HTTP_MAX_RETRIES
+                    && is_retryable_error(&err)
+                    && active_budget > Duration::from_millis(MIN_RETRY_BUDGET_MS)
+                {
                     let backoff = retry_backoff_ms(attempt, worker_id, cycle);
                     attempt += 1;
-                    let sleep_until =
-                        (TokioInstant::now() + Duration::from_millis(backoff)).min(cycle_deadline);
+                    let max_sleep =
+                        active_budget.saturating_sub(Duration::from_millis(MIN_RETRY_BUDGET_MS));
+                    let sleep_dur = Duration::from_millis(backoff).min(max_sleep);
+                    let sleep_until = TokioInstant::now() + sleep_dur;
+                    let sleep_started = Instant::now();
                     loop {
                         match timeout_at(sleep_until, rx.changed()).await {
                             Ok(Ok(())) => {
@@ -1154,6 +1207,7 @@ async fn execute_http_cycle(
                             Err(_) => break,
                         }
                     }
+                    active_budget = active_budget.saturating_sub(sleep_started.elapsed());
                     continue;
                 }
                 return Err(err.into());
@@ -1307,7 +1361,7 @@ mod tests {
         let gate = Semaphore::new(4);
 
         // Exhaust all retries / deadline against closed port
-        let fail_pair = build_client_pair(200, 4, None, &resolver).unwrap();
+        let fail_pair = build_client_pair(200, 4, 2, None, &resolver).unwrap();
         let (_tx_fail, mut rx_fail) = watch::channel(ControlSignal::Run);
         let err = execute_http_cycle(
             &fail_pair,
@@ -1369,7 +1423,7 @@ mod tests {
             }
         });
 
-        let retry_pair = build_client_pair(2_000, 4, None, &resolver).unwrap();
+        let retry_pair = build_client_pair(2_000, 4, 2, None, &resolver).unwrap();
         let (_tx_ok, mut rx_ok) = watch::channel(ControlSignal::Run);
         let outcome = execute_http_cycle(
             &retry_pair,
@@ -1438,7 +1492,7 @@ mod tests {
         assert!(resolver.cache.lock().unwrap().len() <= MAX_DNS_CACHE_ENTRIES);
 
         // HttpClientPool error branches
-        assert!(build_client_pair(1000, 1, Some("://not-a-proxy"), &resolver).is_err());
+        assert!(build_client_pair(1000, 1, 1, Some("://not-a-proxy"), &resolver).is_err());
         let empty_pool = HttpClientPool {
             direct: None,
             proxies: HashMap::new(),
@@ -1467,7 +1521,7 @@ mod tests {
                 .await;
             drop(sock);
         });
-        let pair = build_client_pair(2_000, 4, None, &resolver).unwrap();
+        let pair = build_client_pair(2_000, 4, 2, None, &resolver).unwrap();
         let gate = Semaphore::new(4);
         let (_tx_err, mut rx_err) = watch::channel(ControlSignal::Run);
         let err = execute_http_cycle(
@@ -1493,7 +1547,7 @@ mod tests {
         use tokio::net::TcpListener;
 
         let resolver = Arc::new(CachedDnsResolver::new(Duration::from_secs(60)));
-        let pair = build_client_pair(2_000, 4, None, &resolver).unwrap();
+        let pair = build_client_pair(2_000, 4, 2, None, &resolver).unwrap();
 
         // 2. wait_or_stop receives ControlSignal::Run while sleeping
         let (tx_r, mut rx_r) = watch::channel(ControlSignal::Pause);
@@ -2186,5 +2240,70 @@ mod tests {
         assert!(r1.is_ok());
         assert_eq!(r2, Err(TabloomError::NotRunning));
         assert!(eng_abort.cached_http_pool.lock().unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn test_sharded_pool_url_rotation_and_queue_wait_does_not_burn_active_budget() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        // 1. Cover URL rotation in record_worker_success and record_worker_error
+        let w = Arc::new(Mutex::new(vec![WorkerSnapshot {
+            worker_id: 0,
+            status: WorkerStatus::Running,
+            url: "https://a.example".to_string(),
+            cycle: 0,
+            target_iterations: 0,
+            last_status_code: None,
+            avg_latency_ms: 0.0,
+            errors: 0,
+            proxy_used: None,
+        }]));
+        record_worker_success(&w, 0, "https://b.example", 1, Some(200), 12.5, None);
+        assert_eq!(w.lock().unwrap()[0].url, "https://b.example");
+        record_worker_error(&w, 0, "https://c.example", 2, None);
+        assert_eq!(w.lock().unwrap()[0].url, "https://c.example");
+
+        // 2. Verify semaphore queue wait before retry does not trigger false "cycle deadline exceeded"
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            // First attempt drops connection; second succeeds after queue wait
+            let (sock, _) = listener.accept().await.unwrap();
+            drop(sock);
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 512];
+            let _ = sock.read(&mut buf).await;
+            let _ = sock
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .await;
+        });
+        let resolver = Arc::new(CachedDnsResolver::new(Duration::from_secs(60)));
+        let pair = build_client_pair(500, 8, 4, None, &resolver).unwrap();
+        assert_eq!(pair.primaries.len(), 4.min(MAX_CLIENT_SHARDS));
+        let gate = Arc::new(Semaphore::new(1));
+        // Hold the sole permit for 180ms before releasing; active_budget is 500ms, permit_timeout is 1500ms
+        let held = Arc::clone(&gate).acquire_owned().await.unwrap();
+        let releaser = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(180)).await;
+            drop(held);
+        });
+        let (_tx, mut rx) = watch::channel(ControlSignal::Run);
+        let outcome = execute_http_cycle(
+            &pair,
+            &gate,
+            &mut rx,
+            3,
+            0,
+            &format!("http://{addr}/"),
+            None,
+            500,
+            1_500,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(outcome, CycleOutcome::Completed(Some(200), _)));
+        releaser.await.unwrap();
+        srv.await.unwrap();
     }
 }
