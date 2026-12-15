@@ -104,7 +104,7 @@ jobs:
         env:
           RUSTFLAGS: "-C link-arg=-Wl,-z,max-page-size=16384"
         run: |
-          npx --yes @tauri-apps/cli@2.5.0 android init --ci
+          npx --yes @tauri-apps/cli@2.13.1 android init --ci
           cp -r src-tauri/icons/android/* src-tauri/gen/android/app/src/main/res/ || true
           python3 - <<'PY'
           from pathlib import Path
@@ -181,7 +181,7 @@ jobs:
           }
           KOTLIN
           sed -i 's/^          //' "$MAIN_ACTIVITY"
-          npx --yes @tauri-apps/cli@2.5.0 android build --apk --target aarch64
+          npx --yes @tauri-apps/cli@2.13.1 android build --apk --target aarch64
       - name: Zipalign (16 KB) & Sign Android APK
         env:
           ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
@@ -229,6 +229,15 @@ jobs:
             "$ALIGNED_APK"
 
           "$BUILD_TOOLS/apksigner" verify --verbose "$SIGNED_APK"
+          "$BUILD_TOOLS/zipalign" -c -P 16 4 "$SIGNED_APK"
+
+          EXPECTED_VERSION_CODE="$(node -p "require('./src-tauri/tauri.conf.json').bundle.android.versionCode")"
+          BADGING="$("$BUILD_TOOLS/aapt2" dump badging "$SIGNED_APK")"
+          echo "$BADGING" | head -n 5
+          echo "$BADGING" | grep -Fq "package: name='dev.voxdroid.tabloom'" || { echo "ERROR: unexpected Android package name" >&2; exit 1; }
+          echo "$BADGING" | grep -Fq "versionCode='${EXPECTED_VERSION_CODE}'" || { echo "ERROR: expected versionCode=${EXPECTED_VERSION_CODE}" >&2; exit 1; }
+          echo "$BADGING" | grep -Fq "versionName='${VERSION}'" || { echo "ERROR: expected versionName=${VERSION}" >&2; exit 1; }
+          echo "$BADGING" | grep -Fq "native-code: 'arm64-v8a'" || { echo "ERROR: missing arm64-v8a native-code" >&2; exit 1; }
       - name: Upload Signed Android APK Artifact
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
