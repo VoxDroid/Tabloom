@@ -25,17 +25,17 @@ const DEFAULT_USER_AGENT: &str = "Mozilla/5.0 (Linux; Android 14; Mobile) AppleW
 const DEFAULT_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Tabloom/2.0";
 
 #[cfg(target_os = "android")]
-const MAX_IN_FLIGHT_SOCKETS: usize = 256;
+const MAX_IN_FLIGHT_SOCKETS: usize = 64;
 #[cfg(not(target_os = "android"))]
 const MAX_IN_FLIGHT_SOCKETS: usize = 512;
 
 #[cfg(target_os = "android")]
-const MAX_IDLE_PER_HOST: usize = 64;
+const MAX_IDLE_PER_HOST: usize = 32;
 #[cfg(not(target_os = "android"))]
 const MAX_IDLE_PER_HOST: usize = 128;
 
 #[cfg(target_os = "android")]
-const MAX_CLIENT_SHARDS: usize = 4;
+const MAX_CLIENT_SHARDS: usize = 2;
 #[cfg(not(target_os = "android"))]
 const MAX_CLIENT_SHARDS: usize = 8;
 
@@ -44,9 +44,16 @@ const MIN_RETRY_BUDGET_MS: u64 = 25;
 const DNS_CACHE_TTL_SECS: u64 = 120;
 const DNS_STALE_GRACE_SECS: u64 = 10;
 const MAX_DNS_CACHE_ENTRIES: usize = 1024;
+#[cfg(target_os = "android")]
+const HTTP_MAX_RETRIES: u32 = 2;
+#[cfg(not(target_os = "android"))]
 const HTTP_MAX_RETRIES: u32 = 4;
 const RETRY_BACKOFF_MS: [u64; 4] = [80, 200, 500, 1_000];
-const MAX_BODY_DRAIN_BYTES: usize = 16 * 1024 * 1024;
+#[cfg(target_os = "android")]
+const MAX_BODY_DRAIN_BYTES: usize = 4 * 1024;
+#[cfg(not(target_os = "android"))]
+const MAX_BODY_DRAIN_BYTES: usize = 32 * 1024;
+const BODY_DRAIN_TIMEOUT_MS: u64 = 150;
 const GRACEFUL_STOP_MS: u64 = 150;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -691,7 +698,12 @@ impl TabloomEngine {
         };
         let active_workers = workers
             .iter()
-            .filter(|w| matches!(w.status, WorkerStatus::Running | WorkerStatus::Paused))
+            .filter(|w| {
+                matches!(
+                    w.status,
+                    WorkerStatus::Running | WorkerStatus::Paused | WorkerStatus::Error
+                )
+            })
             .count();
         let completed_cycles = workers.iter().map(|w| w.cycle).sum();
         let total_errors = workers.iter().map(|w| w.errors).sum();
@@ -1150,17 +1162,21 @@ async fn execute_http_cycle(
                     let status = resp.status().as_u16();
                     let mut drained: usize = 0;
                     let mut body_err: Option<reqwest::Error> = None;
+                    let drain_deadline =
+                        TokioInstant::now() + Duration::from_millis(BODY_DRAIN_TIMEOUT_MS);
                     loop {
-                        match resp.chunk().await {
-                            Ok(Some(chunk)) => {
+                        match timeout_at(drain_deadline, resp.chunk()).await {
+                            Ok(Ok(Some(chunk))) => {
                                 drained = drained.saturating_add(chunk.len());
                                 if drained >= MAX_BODY_DRAIN_BYTES {
                                     break;
                                 }
                             }
-                            Ok(None) => break,
-                            Err(e) => {
-                                body_err = Some(e);
+                            Ok(Ok(None)) | Err(_) => break,
+                            Ok(Err(e)) => {
+                                if !e.is_timeout() {
+                                    body_err = Some(e);
+                                }
                                 break;
                             }
                         }
@@ -2305,5 +2321,61 @@ mod tests {
         assert!(matches!(outcome, CycleOutcome::Completed(Some(200), _)));
         releaser.await.unwrap();
         srv.await.unwrap();
+
+        // 3. Slow response body after 200 OK headers completes cleanly on drain timeout
+        //    AND when the overall request timeout fires during body drain.
+        let slow_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let slow_addr = slow_listener.local_addr().unwrap();
+        let slow_srv = tokio::spawn(async move {
+            let mut handlers = Vec::new();
+            for _ in 0..2 {
+                let (mut sock, _) = slow_listener.accept().await.unwrap();
+                handlers.push(tokio::spawn(async move {
+                    let mut buf = [0u8; 512];
+                    let _ = sock.read(&mut buf).await;
+                    let _ = sock
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 4096\r\nConnection: close\r\n\r\n",
+                        )
+                        .await;
+                    tokio::time::sleep(Duration::from_millis(350)).await;
+                }));
+            }
+            for h in handlers {
+                let _ = h.await;
+            }
+        });
+        let slow_drain = execute_http_cycle(
+            &pair,
+            &gate,
+            &mut rx,
+            0,
+            1,
+            &format!("http://{slow_addr}/"),
+            None,
+            1_000,
+            1_000,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(slow_drain, CycleOutcome::Completed(Some(200), _)));
+
+        // Overall request timeout (60ms < BODY_DRAIN_TIMEOUT_MS) firing during body read
+        let tight_pair = build_client_pair(80, 4, 2, None, &resolver).unwrap();
+        let tight_drain = execute_http_cycle(
+            &tight_pair,
+            &gate,
+            &mut rx,
+            1,
+            2,
+            &format!("http://{slow_addr}/"),
+            None,
+            80,
+            1_000,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(tight_drain, CycleOutcome::Completed(Some(200), _)));
+        slow_srv.await.unwrap();
     }
 }
