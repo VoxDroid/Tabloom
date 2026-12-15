@@ -7,7 +7,7 @@
     "dev": "vite --port 1420 --strictPort",
     "build": "vite build",
     "preview": "vite preview",
-    "tauri": "npx --yes @tauri-apps/cli@2",
+    "tauri": "npx --yes @tauri-apps/cli@2.5.0",
     "check": "svelte-check --tsconfig ./tsconfig.json",
     "test": "vitest run",
     "test:coverage": "vitest run --coverage"
