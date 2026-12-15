@@ -1,8 +1,10 @@
 use std::collections::HashMap;
 use std::error::Error as StdError;
+use std::future::Future;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, ACCEPT_LANGUAGE};
@@ -38,6 +40,7 @@ const MAX_DNS_CACHE_ENTRIES: usize = 1024;
 const HTTP_MAX_RETRIES: u32 = 4;
 const RETRY_BACKOFF_MS: [u64; 4] = [80, 200, 500, 1_000];
 const MAX_BODY_DRAIN_BYTES: usize = 16 * 1024 * 1024;
+const GRACEFUL_STOP_MS: u64 = 150;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -82,9 +85,9 @@ enum ControlSignal {
     Stop,
 }
 
-#[cfg_attr(test, derive(Debug, PartialEq, Eq))]
+#[cfg_attr(test, derive(Debug, PartialEq))]
 enum CycleOutcome {
-    Completed(Option<u16>),
+    Completed(Option<u16>, f64),
     Stopped,
 }
 
@@ -94,6 +97,7 @@ struct ActiveRun {
     workers_ref: Arc<Mutex<Vec<WorkerSnapshot>>>,
     remaining_workers: Arc<AtomicUsize>,
     done_notify: Arc<Notify>,
+    stopping: AtomicBool,
 }
 
 impl ActiveRun {
@@ -260,6 +264,8 @@ struct HttpClientPair {
     fallback_http1: reqwest::Client,
 }
 
+type HttpPoolKey = (u64, usize, Vec<String>);
+
 /// Reusable pooled HTTP clients (direct or pre-built per-proxy pairs) sharing a cached DNS resolver.
 struct HttpClientPool {
     direct: Option<HttpClientPair>,
@@ -274,13 +280,15 @@ impl HttpClientPool {
         }
     }
 
-    fn new(timeout_ms: u64, concurrency: usize, proxy_urls: &[String]) -> Result<Self> {
-        let resolver = Arc::new(CachedDnsResolver::new(Duration::from_secs(
-            DNS_CACHE_TTL_SECS,
-        )));
+    fn new_with_resolver(
+        timeout_ms: u64,
+        concurrency: usize,
+        proxy_urls: &[String],
+        resolver: &Arc<CachedDnsResolver>,
+    ) -> Result<Self> {
         let pool_max = concurrency.clamp(1, MAX_IDLE_PER_HOST);
         let direct = if proxy_urls.is_empty() {
-            Some(build_client_pair(timeout_ms, pool_max, None, &resolver)?)
+            Some(build_client_pair(timeout_ms, pool_max, None, resolver)?)
         } else {
             None
         };
@@ -289,7 +297,7 @@ impl HttpClientPool {
         for p in proxy_urls {
             if !proxies.contains_key(p) {
                 let pair =
-                    build_client_pair(timeout_ms, per_proxy_pool, Some(p.as_str()), &resolver)?;
+                    build_client_pair(timeout_ms, per_proxy_pool, Some(p.as_str()), resolver)?;
                 proxies.insert(p.clone(), pair);
             }
         }
@@ -318,6 +326,8 @@ pub struct TabloomEngine {
     engine_mode: Arc<Mutex<EngineMode>>,
     paused: Arc<Mutex<bool>>,
     active_run: Mutex<Option<Arc<ActiveRun>>>,
+    dns_resolver: Arc<CachedDnsResolver>,
+    cached_http_pool: Mutex<Option<(HttpPoolKey, Arc<HttpClientPool>)>>,
 }
 
 impl TabloomEngine {
@@ -328,7 +338,34 @@ impl TabloomEngine {
             engine_mode: Arc::new(Mutex::new(EngineMode::HttpTurbo)),
             paused: Arc::new(Mutex::new(false)),
             active_run: Mutex::new(None),
+            dns_resolver: Arc::new(CachedDnsResolver::new(Duration::from_secs(
+                DNS_CACHE_TTL_SECS,
+            ))),
+            cached_http_pool: Mutex::new(None),
         }
+    }
+
+    fn get_or_build_http_pool(
+        &self,
+        timeout_ms: u64,
+        concurrency: usize,
+        proxy_urls: &[String],
+    ) -> Result<Arc<HttpClientPool>> {
+        let key: HttpPoolKey = (
+            timeout_ms,
+            concurrency.clamp(1, MAX_IDLE_PER_HOST),
+            proxy_urls.to_vec(),
+        );
+        if let Some((cached_key, cached_pool)) = lock_unpoisoned(&self.cached_http_pool).as_ref() {
+            if *cached_key == key {
+                return Ok(Arc::clone(cached_pool));
+            }
+        }
+        let dns = &self.dns_resolver;
+        let pool = HttpClientPool::new_with_resolver(timeout_ms, concurrency, proxy_urls, dns)?;
+        let fresh = Arc::new(pool);
+        *lock_unpoisoned(&self.cached_http_pool) = Some((key, Arc::clone(&fresh)));
+        Ok(fresh)
     }
 
     pub fn logs(&self) -> &LogBuffer {
@@ -354,21 +391,24 @@ impl TabloomEngine {
             ));
         }
 
+        let mut run_guard = lock_unpoisoned(&self.active_run);
+        if run_guard
+            .as_ref()
+            .is_some_and(|r| r.is_active() || r.stopping.load(Ordering::Acquire))
+        {
+            return Err(TabloomError::AlreadyRunning);
+        }
+
         let http_pool = if profile.engine_mode == EngineMode::HttpTurbo {
             let active_proxies = proxy_selector
                 .as_deref()
                 .map(ProxySelector::proxies)
                 .unwrap_or(&[]);
-            let (t, c) = (profile.timing.timeout_ms, profile.concurrency);
-            Arc::new(HttpClientPool::new(t, c, active_proxies)?)
+            let (t_ms, conc) = (profile.timing.timeout_ms, profile.concurrency);
+            self.get_or_build_http_pool(t_ms, conc, active_proxies)?
         } else {
             Arc::new(HttpClientPool::empty())
         };
-
-        let mut run_guard = lock_unpoisoned(&self.active_run);
-        if run_guard.as_ref().is_some_and(|r| r.is_active()) {
-            return Err(TabloomError::AlreadyRunning);
-        }
 
         *lock_unpoisoned(&self.engine_mode) = profile.engine_mode;
         *lock_unpoisoned(&self.paused) = false;
@@ -445,6 +485,7 @@ impl TabloomEngine {
             workers_ref,
             remaining_workers,
             done_notify,
+            stopping: AtomicBool::new(false),
         }));
         Ok(())
     }
@@ -452,8 +493,14 @@ impl TabloomEngine {
     pub fn pause(&self) -> Result<()> {
         let mut guard = lock_unpoisoned(&self.active_run);
         let run = guard.as_ref().ok_or(TabloomError::NotRunning)?;
+        if run.stopping.load(Ordering::Acquire) {
+            return Err(TabloomError::NotRunning);
+        }
         if !run.is_active() {
+            let workers_ref = Arc::clone(&run.workers_ref);
             *guard = None;
+            drop(guard);
+            self.sync_workers_snapshot(&workers_ref);
             return Err(TabloomError::NotRunning);
         }
         run.control_tx.send_if_modified(|sig| {
@@ -472,8 +519,14 @@ impl TabloomEngine {
     pub fn resume(&self) -> Result<()> {
         let mut guard = lock_unpoisoned(&self.active_run);
         let run = guard.as_ref().ok_or(TabloomError::NotRunning)?;
+        if run.stopping.load(Ordering::Acquire) {
+            return Err(TabloomError::NotRunning);
+        }
         if !run.is_active() {
+            let workers_ref = Arc::clone(&run.workers_ref);
             *guard = None;
+            drop(guard);
+            self.sync_workers_snapshot(&workers_ref);
             return Err(TabloomError::NotRunning);
         }
         run.control_tx.send_if_modified(|sig| {
@@ -499,20 +552,49 @@ impl TabloomEngine {
     async fn stop_inner(&self) -> Result<()> {
         let run = {
             let mut guard = lock_unpoisoned(&self.active_run);
-            guard.take()
-        }
-        .ok_or(TabloomError::NotRunning)?;
+            let Some(run) = guard.clone() else {
+                return Err(TabloomError::NotRunning);
+            };
+            if run.stopping.load(Ordering::Acquire) {
+                return Err(TabloomError::NotRunning);
+            }
+            if !run.is_active() {
+                let workers_ref = Arc::clone(&run.workers_ref);
+                *guard = None;
+                drop(guard);
+                self.sync_workers_snapshot(&workers_ref);
+                return Err(TabloomError::NotRunning);
+            }
+            run.stopping.store(true, Ordering::Release);
+            let _ = run.control_tx.send(ControlSignal::Stop);
+            *lock_unpoisoned(&self.paused) = false;
+            run
+        };
 
-        if !run.is_active() {
-            return Err(TabloomError::NotRunning);
+        // Give already-in-flight requests a brief graceful window to finish cleanly so we
+        // avoid an HTTP/2 RST_STREAM / TCP RST burst that triggers server throttling on restart.
+        let mut graceful_timeout = false;
+        let grace_deadline = TokioInstant::now() + Duration::from_millis(GRACEFUL_STOP_MS);
+        loop {
+            let mut notified = Box::pin(run.done_notify.notified());
+            notified.as_mut().enable();
+            if run.remaining_workers.load(Ordering::Acquire) == 0 {
+                break;
+            }
+            if timeout_at(grace_deadline, notified).await.is_err() {
+                graceful_timeout = true;
+                break;
+            }
         }
 
-        let _ = run.control_tx.send(ControlSignal::Stop);
-        *lock_unpoisoned(&self.paused) = false;
-        tokio::time::sleep(Duration::from_millis(15)).await;
         let handles = std::mem::take(&mut *lock_unpoisoned(&run.handles));
+        if graceful_timeout {
+            for h in &handles {
+                h.abort();
+            }
+            *lock_unpoisoned(&self.cached_http_pool) = None;
+        }
         for h in handles {
-            h.abort();
             let _ = h.await;
         }
         {
@@ -524,6 +606,10 @@ impl TabloomEngine {
             }
         }
         self.sync_workers_snapshot(&run.workers_ref);
+        {
+            let mut guard = lock_unpoisoned(&self.active_run);
+            let _ = guard.take_if(|cur| Arc::ptr_eq(cur, &run));
+        }
         self.logs
             .push(LogLevel::Warn, None, "Emergency stop executed");
         Ok(())
@@ -546,7 +632,8 @@ impl TabloomEngine {
         };
         let _keepalive = run.control_tx.clone();
         loop {
-            let notified = run.done_notify.notified();
+            let mut notified = Box::pin(run.done_notify.notified());
+            notified.as_mut().enable();
             if run.remaining_workers.load(Ordering::Acquire) == 0 {
                 break;
             }
@@ -633,9 +720,10 @@ async fn run_worker_loop(
             .map(|s| s.select(worker_id, cycle).to_string());
         let safe_proxy = proxy_str.as_deref().map(redact_url_credentials);
 
-        let started = Instant::now();
         let step_result: Result<CycleOutcome> = match prof.engine_mode {
             EngineMode::HttpTurbo => {
+                let queue_slots = prof.concurrency.div_ceil(MAX_IN_FLIGHT_SOCKETS).max(1) as u64;
+                let permit_timeout_ms = prof.timing.timeout_ms.saturating_mul(queue_slots).max(1);
                 execute_http_turbo_step(
                     &pool_ref,
                     proxy_str.as_deref(),
@@ -646,10 +734,12 @@ async fn run_worker_loop(
                     &target_url,
                     ua.as_deref(),
                     prof.timing.timeout_ms,
+                    permit_timeout_ms,
                 )
                 .await
             }
             EngineMode::PooledCdp | EngineMode::DedicatedWindow => {
+                let started = Instant::now();
                 let ws_url = prof.cdp_endpoint.as_deref().unwrap_or_default();
                 let client = CdpClient::new(ws_url, prof.timing.timeout_ms);
                 client
@@ -661,17 +751,18 @@ async fn run_worker_loop(
                         &prof.recipe,
                     )
                     .await
-                    .map(|()| CycleOutcome::Completed(Some(200)))
+                    .map(|()| {
+                        CycleOutcome::Completed(Some(200), started.elapsed().as_secs_f64() * 1000.0)
+                    })
             }
         };
-        let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
 
         match step_result {
             Ok(CycleOutcome::Stopped) => {
                 set_worker_status(&workers_ref, worker_id, WorkerStatus::Stopped);
                 break;
             }
-            Ok(CycleOutcome::Completed(code)) => {
+            Ok(CycleOutcome::Completed(code, elapsed_ms)) => {
                 cycle += 1;
                 successes += 1;
                 total_latency_ms += elapsed_ms;
@@ -705,6 +796,9 @@ async fn run_worker_loop(
         let delay = prof.timing.effective_delay_ms(worker_id, cycle);
         if delay > 0 && !wait_or_stop(&mut rx, delay, &workers_ref, worker_id).await {
             break;
+        }
+        if delay == 0 && prof.concurrency > MAX_IN_FLIGHT_SOCKETS {
+            tokio::task::yield_now().await;
         }
     }
 }
@@ -900,6 +994,43 @@ fn retry_backoff_ms(attempt: u32, worker_id: usize, cycle: u64) -> u64 {
     base + (mix % jitter_span)
 }
 
+async fn acquire_permit_or_stop<'a>(
+    gate: &'a Semaphore,
+    rx: &mut watch::Receiver<ControlSignal>,
+    deadline: TokioInstant,
+) -> Result<Option<tokio::sync::SemaphorePermit<'a>>> {
+    let mut acquire_fut = Box::pin(timeout_at(deadline, gate.acquire()));
+    loop {
+        if *rx.borrow_and_update() == ControlSignal::Stop {
+            return Ok(None);
+        }
+        let step = {
+            let mut changed_fut = Box::pin(rx.changed());
+            std::future::poll_fn(|cx| {
+                if let Poll::Ready(res) = acquire_fut.as_mut().poll(cx) {
+                    return Poll::Ready(Ok(res));
+                }
+                if let Poll::Ready(res) = changed_fut.as_mut().poll(cx) {
+                    return Poll::Ready(Err(res));
+                }
+                Poll::Pending
+            })
+            .await
+        };
+        match step {
+            Ok(Ok(Ok(permit))) => return Ok(Some(permit)),
+            Ok(Ok(Err(_))) => {
+                return Err(TabloomError::Network(
+                    "in-flight semaphore closed".to_string(),
+                ))
+            }
+            Ok(Err(_)) => return Err(TabloomError::Network("cycle deadline exceeded".to_string())),
+            Err(Ok(())) => continue,
+            Err(Err(_)) => return Ok(None),
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn execute_http_turbo_step(
     pool_ref: &HttpClientPool,
@@ -911,10 +1042,19 @@ async fn execute_http_turbo_step(
     target_url: &str,
     user_agent: Option<&str>,
     timeout_ms: u64,
+    permit_timeout_ms: u64,
 ) -> Result<CycleOutcome> {
     let pair = pool_ref.pair_for(proxy)?;
     execute_http_cycle(
-        pair, gate, rx, worker_id, cycle, target_url, user_agent, timeout_ms,
+        pair,
+        gate,
+        rx,
+        worker_id,
+        cycle,
+        target_url,
+        user_agent,
+        timeout_ms,
+        permit_timeout_ms,
     )
     .await
 }
@@ -929,22 +1069,29 @@ async fn execute_http_cycle(
     url: &str,
     user_agent: Option<&str>,
     timeout_ms: u64,
+    permit_timeout_ms: u64,
 ) -> Result<CycleOutcome> {
-    let cycle_deadline = TokioInstant::now() + Duration::from_millis(timeout_ms.max(1));
+    let mut request_deadline: Option<TokioInstant> = None;
     let mut attempt: u32 = 0;
 
     loop {
+        let permit_deadline = request_deadline.unwrap_or_else(|| {
+            TokioInstant::now() + Duration::from_millis(permit_timeout_ms.max(1))
+        });
+        let Some(_permit) = acquire_permit_or_stop(gate, rx, permit_deadline).await? else {
+            return Ok(CycleOutcome::Stopped);
+        };
+
+        let cycle_deadline = *request_deadline
+            .get_or_insert_with(|| TokioInstant::now() + Duration::from_millis(timeout_ms.max(1)));
         let now = TokioInstant::now();
         if now >= cycle_deadline {
             return Err(TabloomError::Network("cycle deadline exceeded".to_string()));
         }
         let remaining = cycle_deadline.saturating_duration_since(now);
+        let req_started = Instant::now();
 
         let attempt_res: std::result::Result<u16, reqwest::Error> = {
-            let _permit = timeout_at(cycle_deadline, gate.acquire())
-                .await
-                .map_err(|_| TabloomError::Network("cycle deadline exceeded".to_string()))?
-                .map_err(|_| TabloomError::Network("in-flight semaphore closed".to_string()))?;
             // Attempts 0..2 use pooled HTTP/2+HTTP/1.1; retries >= 2 fall back to a fresh HTTP/1.1 socket.
             let client = if attempt < 2 {
                 &pair.primary
@@ -983,9 +1130,13 @@ async fn execute_http_cycle(
                 Err(e) => Err(e),
             }
         };
+        drop(_permit);
 
         match attempt_res {
-            Ok(status) => return Ok(CycleOutcome::Completed(Some(status))),
+            Ok(status) => {
+                let elapsed_ms = req_started.elapsed().as_secs_f64() * 1000.0;
+                return Ok(CycleOutcome::Completed(Some(status), elapsed_ms));
+            }
             Err(err) => {
                 if attempt < HTTP_MAX_RETRIES && is_retryable_error(&err) {
                     let backoff = retry_backoff_ms(attempt, worker_id, cycle);
@@ -1167,6 +1318,7 @@ mod tests {
             "http://127.0.0.1:1",
             None,
             200,
+            200,
         )
         .await
         .unwrap_err();
@@ -1186,6 +1338,7 @@ mod tests {
             0,
             "http://127.0.0.1:1",
             None,
+            2_000,
             2_000,
         )
         .await
@@ -1227,10 +1380,11 @@ mod tests {
             &format!("http://{addr}/"),
             Some("TestUA/1"),
             2_000,
+            2_000,
         )
         .await
         .unwrap();
-        assert!(matches!(outcome, CycleOutcome::Completed(Some(200))));
+        assert!(matches!(outcome, CycleOutcome::Completed(Some(200), _)));
         assert_eq!(attempts.load(Ordering::SeqCst), 3);
         srv.await.unwrap();
     }
@@ -1325,6 +1479,7 @@ mod tests {
             &format!("http://{addr}/"),
             None,
             2_000,
+            2_000,
         )
         .await
         .unwrap_err();
@@ -1385,6 +1540,7 @@ mod tests {
             "http://127.0.0.1:1",
             None,
             1_000,
+            1_000,
         )
         .await
         .unwrap_err();
@@ -1400,6 +1556,7 @@ mod tests {
             0,
             "not-a-valid-url",
             None,
+            1_000,
             1_000,
         )
         .await
@@ -1420,6 +1577,7 @@ mod tests {
             0,
             "http://127.0.0.1:1",
             None,
+            2_000,
             2_000,
         )
         .await
@@ -1453,10 +1611,11 @@ mod tests {
             &format!("http://{addr}/"),
             None,
             5_000,
+            5_000,
         )
         .await
         .unwrap();
-        assert!(matches!(big_res, CycleOutcome::Completed(Some(200))));
+        assert!(matches!(big_res, CycleOutcome::Completed(Some(200), _)));
         let _ = big_srv.await;
     }
 
@@ -1469,13 +1628,14 @@ mod tests {
         assert!(collect_non_empty_addrs("empty.test", Vec::new()).is_err());
 
         // 2. HttpClientPool::new with duplicate proxy URL
-        let dup_pool = HttpClientPool::new(
+        let dup_pool = HttpClientPool::new_with_resolver(
             2_000,
             4,
             &[
                 "http://127.0.0.1:8080".to_string(),
                 "http://127.0.0.1:8080".to_string(),
             ],
+            &Arc::new(CachedDnsResolver::new(Duration::from_secs(60))),
         )
         .unwrap();
         assert!(dup_pool.pair_for(Some("http://127.0.0.1:8080")).is_ok());
@@ -1497,6 +1657,7 @@ mod tests {
             workers_ref: Arc::new(Mutex::new(Vec::new())),
             remaining_workers: Arc::clone(&remaining),
             done_notify: Arc::clone(&notify),
+            stopping: AtomicBool::new(false),
         }));
         assert!(eng.is_running());
         remaining.store(0, Ordering::Release);
@@ -1527,6 +1688,7 @@ mod tests {
             workers_ref: Arc::new(Mutex::new(Vec::new())),
             remaining_workers: rem2,
             done_notify: done2,
+            stopping: AtomicBool::new(false),
         }));
         let eng2_c = Arc::clone(&eng2);
         let waiter = tokio::spawn(async move { eng2_c.wait_for_completion().await });
@@ -1556,6 +1718,7 @@ mod tests {
             workers_ref: Arc::new(Mutex::new(Vec::new())),
             remaining_workers: rem3,
             done_notify: done3,
+            stopping: AtomicBool::new(false),
         }));
         let dup_prof = JobProfile {
             urls: vec!["http://127.0.0.1:9/".to_string()],
@@ -1619,7 +1782,13 @@ mod tests {
                 .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
                 .await;
         });
-        let ok_pool = HttpClientPool::new(2_000, 4, &[]).unwrap();
+        let ok_pool = HttpClientPool::new_with_resolver(
+            2_000,
+            4,
+            &[],
+            &Arc::new(CachedDnsResolver::new(Duration::from_secs(60))),
+        )
+        .unwrap();
         let gate = Semaphore::new(4);
         let (tx_p, mut rx_p) = watch::channel(ControlSignal::Run);
         let tx_p_clone = tx_p.clone();
@@ -1637,10 +1806,12 @@ mod tests {
             &format!("http://{addr}/"),
             None,
             2_000,
+            2_000,
         )
         .await
         .unwrap();
-        assert_eq!(res, CycleOutcome::Completed(Some(200)));
+        assert!(matches!(res, CycleOutcome::Completed(Some(200), ms) if ms >= 0.0));
+        assert_eq!(res, res);
         assert_ne!(res, CycleOutcome::Stopped);
         assert!(format!("{res:?}").contains("200"));
         assert!(format!("{:?}", CycleOutcome::Stopped).contains("Stopped"));
@@ -1678,7 +1849,15 @@ mod tests {
             proxy_used: None,
         }]));
         let (stop_tx, stop_rx) = watch::channel(ControlSignal::Run);
-        let stop_pool = Arc::new(HttpClientPool::new(5_000, 2, &[]).unwrap());
+        let stop_pool = Arc::new(
+            HttpClientPool::new_with_resolver(
+                5_000,
+                2,
+                &[],
+                &Arc::new(CachedDnsResolver::new(Duration::from_secs(60))),
+            )
+            .unwrap(),
+        );
         let stop_gate = Arc::new(Semaphore::new(2));
         let stop_wref_c = Arc::clone(&stop_wref);
         let worker_task = tokio::spawn(async move {
@@ -1713,6 +1892,7 @@ mod tests {
             "http://127.0.0.1:9/",
             None,
             10,
+            10,
         )
         .await
         .unwrap_err();
@@ -1721,5 +1901,290 @@ mod tests {
         drop(tx_p);
         let _ = pause_task.await;
         let _ = srv.await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn test_restart_fairness_warm_pool_and_stop_abort_branches() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        // 1. acquire_permit_or_stop: immediate Stop, Pause->Stop, dropped sender, and closed semaphore
+        let gate = Semaphore::new(0);
+        let (tx_s, mut rx_s) = watch::channel(ControlSignal::Stop);
+        let dl1 = TokioInstant::now() + Duration::from_secs(5);
+        assert!(acquire_permit_or_stop(&gate, &mut rx_s, dl1)
+            .await
+            .unwrap()
+            .is_none());
+        drop(tx_s);
+
+        let (tx_ps, mut rx_ps) = watch::channel(ControlSignal::Run);
+        let dl2 = TokioInstant::now() + Duration::from_secs(5);
+        let ps_task = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            let _ = tx_ps.send(ControlSignal::Pause);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            let _ = tx_ps.send(ControlSignal::Stop);
+        });
+        assert!(acquire_permit_or_stop(&gate, &mut rx_ps, dl2)
+            .await
+            .unwrap()
+            .is_none());
+        ps_task.await.unwrap();
+
+        let (tx_d, mut rx_d) = watch::channel(ControlSignal::Run);
+        let dl3 = TokioInstant::now() + Duration::from_secs(5);
+        let d_task = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            drop(tx_d);
+        });
+        assert!(acquire_permit_or_stop(&gate, &mut rx_d, dl3)
+            .await
+            .unwrap()
+            .is_none());
+        d_task.await.unwrap();
+
+        let closed_gate = Semaphore::new(0);
+        closed_gate.close();
+        let (_tx_cl, mut rx_cl) = watch::channel(ControlSignal::Run);
+        let dl4 = TokioInstant::now() + Duration::from_secs(5);
+        let cl_err = acquire_permit_or_stop(&closed_gate, &mut rx_cl, dl4)
+            .await
+            .unwrap_err();
+        assert!(cl_err.to_string().contains("in-flight semaphore closed"));
+
+        // 1b. execute_http_cycle returns CycleOutcome::Stopped when stop is signaled before permit
+        let pool_stop = HttpClientPool::new_with_resolver(
+            2_000,
+            4,
+            &[],
+            &Arc::new(CachedDnsResolver::new(Duration::from_secs(60))),
+        )
+        .unwrap();
+        let gate_stop = Semaphore::new(1);
+        let (_tx_es, mut rx_es) = watch::channel(ControlSignal::Stop);
+        let es_out = execute_http_cycle(
+            pool_stop.pair_for(None).unwrap(),
+            &gate_stop,
+            &mut rx_es,
+            0,
+            1,
+            "http://127.0.0.1:1/never",
+            None,
+            2_000,
+            2_000,
+        )
+        .await
+        .unwrap();
+        assert_eq!(es_out, CycleOutcome::Stopped);
+
+        // 2. Properly-framed keep-alive mock server with tracked connection handles
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_stop = Arc::new(AtomicBool::new(false));
+        let server_stop_bg = Arc::clone(&server_stop);
+        let server_task = tokio::spawn(async move {
+            let mut conn_handles = Vec::new();
+            loop {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                if server_stop_bg.load(Ordering::Acquire) {
+                    break;
+                }
+                conn_handles.push(tokio::spawn(async move {
+                    let mut req_buf = Vec::with_capacity(512);
+                    let mut chunk = [0u8; 512];
+                    loop {
+                        let n = sock.read(&mut chunk).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        req_buf.extend_from_slice(&chunk[..n]);
+                        while let Some(pos) = req_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            req_buf.drain(..pos + 4);
+                            let _ = sock
+                                .write_all(
+                                    b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok",
+                                )
+                                .await;
+                        }
+                    }
+                }));
+            }
+            for h in conn_handles {
+                h.abort();
+            }
+        });
+
+        // 2a. Warm pool reuse across clean Stop -> Start at modest concurrency (deterministic 0 aborts)
+        let eng_warm = TabloomEngine::new(64);
+        let warm_prof = JobProfile {
+            urls: vec![format!("http://{addr}/warm")],
+            concurrency: 4,
+            iterations: 0,
+            timing: crate::TimingConfig {
+                interval_ms: 5,
+                jitter_ms: 0,
+                timeout_ms: 5_000,
+            },
+            ..Default::default()
+        };
+        async fn poll_until(timeout: Duration, interval: Duration, cond: &dyn Fn() -> bool) {
+            tokio::time::timeout(timeout, async {
+                while !cond() {
+                    tokio::time::sleep(interval).await;
+                }
+            })
+            .await
+            .unwrap();
+        }
+        eng_warm.start(warm_prof.clone()).unwrap();
+        poll_until(Duration::from_secs(5), Duration::from_millis(5), &|| {
+            eng_warm.snapshot().completed_cycles > 0
+        })
+        .await;
+        eng_warm.pause().unwrap();
+        eng_warm.pause().unwrap();
+        eng_warm.resume().unwrap();
+        eng_warm.resume().unwrap();
+        eng_warm.stop().await.unwrap();
+        let pool_ptr_before = eng_warm
+            .cached_http_pool
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|(_, p)| Arc::as_ptr(p));
+        let mut warm_prof2 = warm_prof;
+        warm_prof2.iterations = 1;
+        eng_warm.start(warm_prof2).unwrap();
+        let pool_ptr_after = eng_warm
+            .cached_http_pool
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map(|(_, p)| Arc::as_ptr(p));
+        assert!(pool_ptr_before.is_some());
+        assert_eq!(pool_ptr_before, pool_ptr_after);
+        poll_until(Duration::from_secs(5), Duration::from_millis(5), &|| {
+            !eng_warm.is_running()
+        })
+        .await;
+        assert_eq!(eng_warm.resume(), Err(TabloomError::NotRunning));
+        eng_warm.wait_for_completion().await;
+        drop(eng_warm);
+
+        // 2b. High-concurrency (> MAX_IN_FLIGHT_SOCKETS) Run 1 -> Stop -> Run 2 fairness & post-finish stop()
+        let eng = TabloomEngine::new(256);
+        let workers_n = MAX_IN_FLIGHT_SOCKETS + 32;
+        let run1_prof = JobProfile {
+            urls: vec![format!("http://{addr}/fast")],
+            concurrency: workers_n,
+            iterations: 0,
+            timing: crate::TimingConfig {
+                interval_ms: 0,
+                jitter_ms: 0,
+                timeout_ms: 5_000,
+            },
+            ..Default::default()
+        };
+        eng.start(run1_prof).unwrap();
+        poll_until(Duration::from_secs(10), Duration::from_millis(5), &|| {
+            eng.snapshot().completed_cycles > 0
+        })
+        .await;
+        eng.stop().await.unwrap();
+        assert!(!eng.is_running());
+
+        let run2_prof = JobProfile {
+            urls: vec![format!("http://{addr}/fast")],
+            concurrency: workers_n,
+            iterations: 2,
+            timing: crate::TimingConfig {
+                interval_ms: 1,
+                jitter_ms: 0,
+                timeout_ms: 5_000,
+            },
+            ..Default::default()
+        };
+        eng.start(run2_prof).unwrap();
+        poll_until(Duration::from_secs(10), Duration::from_millis(10), &|| {
+            !eng.is_running()
+        })
+        .await;
+        assert_eq!(eng.pause(), Err(TabloomError::NotRunning));
+        assert_eq!(eng.resume(), Err(TabloomError::NotRunning));
+        assert_eq!(eng.stop().await, Err(TabloomError::NotRunning));
+        eng.wait_for_completion().await;
+        let snap2 = eng.snapshot();
+        assert_eq!(snap2.total_workers, workers_n);
+        assert_eq!(snap2.total_errors, 0);
+        assert!(snap2
+            .workers
+            .iter()
+            .all(|w| w.cycle == 2 && w.status == WorkerStatus::Completed));
+        drop(eng);
+        server_stop.store(true, Ordering::Release);
+        let _ = tokio::net::TcpStream::connect(addr).await;
+        server_task.await.unwrap();
+
+        // 3. Forced abort of stragglers evicts cached_http_pool, and concurrent stop/pause/resume/start
+        // are deterministically rejected while stopping == true.
+        let eng_abort = Arc::new(TabloomEngine::new(64));
+        assert_eq!(eng_abort.pause(), Err(TabloomError::NotRunning));
+        assert_eq!(eng_abort.resume(), Err(TabloomError::NotRunning));
+        assert_eq!(eng_abort.stop().await, Err(TabloomError::NotRunning));
+        // Finished active_run slot cleaned up by stop()
+        let (tx_fin, _rx_fin) = watch::channel(ControlSignal::Run);
+        *lock_unpoisoned(&eng_abort.active_run) = Some(Arc::new(ActiveRun {
+            control_tx: tx_fin,
+            handles: Mutex::new(Vec::new()),
+            workers_ref: Arc::new(Mutex::new(Vec::new())),
+            remaining_workers: Arc::new(AtomicUsize::new(0)),
+            done_notify: Arc::new(Notify::new()),
+            stopping: AtomicBool::new(false),
+        }));
+        assert_eq!(eng_abort.stop().await, Err(TabloomError::NotRunning));
+        assert!(eng_abort
+            .get_or_build_http_pool(2_000, 4, &["not a valid proxy".to_string()])
+            .is_err());
+        let _ = eng_abort.get_or_build_http_pool(2_000, 4, &[]).unwrap();
+        let _ = eng_abort.get_or_build_http_pool(3_000, 4, &[]).unwrap();
+        assert!(eng_abort.cached_http_pool.lock().unwrap().is_some());
+        let (tx_a, _rx_a) = watch::channel(ControlSignal::Run);
+        let stuck_handles = vec![
+            tokio::spawn(std::future::pending::<()>()),
+            tokio::spawn(std::future::pending::<()>()),
+        ];
+        let run_abort = Arc::new(ActiveRun {
+            control_tx: tx_a,
+            handles: Mutex::new(stuck_handles),
+            workers_ref: Arc::new(Mutex::new(vec![WorkerSnapshot {
+                worker_id: 0,
+                url: String::new(),
+                status: WorkerStatus::Running,
+                cycle: 0,
+                target_iterations: 0,
+                last_status_code: None,
+                avg_latency_ms: 0.0,
+                errors: 0,
+                proxy_used: None,
+            }])),
+            remaining_workers: Arc::new(AtomicUsize::new(2)),
+            done_notify: Arc::new(Notify::new()),
+            stopping: AtomicBool::new(false),
+        });
+        *lock_unpoisoned(&eng_abort.active_run) = Some(Arc::clone(&run_abort));
+
+        let (r1, r2) = tokio::join!(eng_abort.stop(), async {
+            assert_eq!(eng_abort.pause(), Err(TabloomError::NotRunning));
+            assert_eq!(eng_abort.resume(), Err(TabloomError::NotRunning));
+            assert_eq!(
+                eng_abort.start(JobProfile::default()),
+                Err(TabloomError::AlreadyRunning)
+            );
+            eng_abort.stop().await
+        });
+        assert!(r1.is_ok());
+        assert_eq!(r2, Err(TabloomError::NotRunning));
+        assert!(eng_abort.cached_http_pool.lock().unwrap().is_none());
     }
 }
