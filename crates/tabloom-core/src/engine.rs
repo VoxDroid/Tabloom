@@ -50,11 +50,11 @@ const HTTP_MAX_RETRIES: u32 = 2;
 const HTTP_MAX_RETRIES: u32 = 4;
 const RETRY_BACKOFF_MS: [u64; 4] = [80, 200, 500, 1_000];
 #[cfg(target_os = "android")]
-const MAX_BODY_DRAIN_BYTES: usize = 4 * 1024;
+const MAX_BODY_DRAIN_BYTES: usize = 128 * 1024;
 #[cfg(not(target_os = "android"))]
-const MAX_BODY_DRAIN_BYTES: usize = 32 * 1024;
-const BODY_DRAIN_TIMEOUT_MS: u64 = 150;
-const GRACEFUL_STOP_MS: u64 = 150;
+const MAX_BODY_DRAIN_BYTES: usize = 256 * 1024;
+const BODY_DRAIN_TIMEOUT_MS: u64 = 300;
+const GRACEFUL_STOP_MS: u64 = 300;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -631,7 +631,10 @@ impl TabloomEngine {
         {
             let mut wguard = lock_unpoisoned(&run.workers_ref);
             for w in wguard.iter_mut() {
-                if matches!(w.status, WorkerStatus::Running | WorkerStatus::Paused) {
+                if matches!(
+                    w.status,
+                    WorkerStatus::Running | WorkerStatus::Paused | WorkerStatus::Error
+                ) {
                     w.status = WorkerStatus::Stopped;
                 }
             }
@@ -901,8 +904,8 @@ fn build_http_client(
         .connect_timeout(Duration::from_millis(connect_ms))
         .timeout(Duration::from_millis(timeout_ms))
         .pool_max_idle_per_host(pool_max)
-        .pool_idle_timeout(Duration::from_secs(30))
-        .tcp_keepalive(Duration::from_secs(15))
+        .pool_idle_timeout(Duration::from_secs(15))
+        .tcp_keepalive(Duration::from_secs(10))
         .tcp_nodelay(true)
         .no_gzip()
         .no_brotli()
@@ -913,8 +916,8 @@ fn build_http_client(
     } else {
         builder = builder
             .http2_adaptive_window(true)
-            .http2_keep_alive_interval(Some(Duration::from_secs(15)))
-            .http2_keep_alive_timeout(Duration::from_secs(10))
+            .http2_keep_alive_interval(Some(Duration::from_secs(5)))
+            .http2_keep_alive_timeout(Duration::from_secs(4))
             .http2_keep_alive_while_idle(true);
     }
     if let Some(p) = proxy_url {
@@ -1057,6 +1060,15 @@ fn retry_backoff_ms(attempt: u32, worker_id: usize, cycle: u64) -> u64 {
     base + (mix % jitter_span)
 }
 
+fn attempt_timeout(active_budget: Duration, attempt: u32) -> Duration {
+    if attempt < HTTP_MAX_RETRIES && active_budget >= Duration::from_millis(2_000) {
+        let slice_ms = ((active_budget.as_millis() as u64) * 6 / 10).max(1_000);
+        Duration::from_millis(slice_ms)
+    } else {
+        active_budget
+    }
+}
+
 async fn acquire_permit_or_stop<'a>(
     gate: &'a Semaphore,
     rx: &mut watch::Receiver<ControlSignal>,
@@ -1149,11 +1161,12 @@ async fn execute_http_cycle(
             // Attempts 0..2 use sharded pooled HTTP/2+HTTP/1.1 clients; retries >= 2 fall back
             // to a fresh HTTP/1.1 socket.
             let client = if attempt < 2 {
-                pair.primary_for(worker_id)
+                pair.primary_for(worker_id.wrapping_add(attempt as usize))
             } else {
                 &pair.fallback_http1
             };
-            let mut req = client.get(url).timeout(active_budget);
+            let req_timeout = attempt_timeout(active_budget, attempt);
+            let mut req = client.get(url).timeout(req_timeout);
             if let Some(ua) = user_agent {
                 req = req.header(reqwest::header::USER_AGENT, ua);
             }
@@ -1200,6 +1213,9 @@ async fn execute_http_cycle(
                 ));
             }
             Err(err) => {
+                if *rx.borrow_and_update() == ControlSignal::Stop {
+                    return Ok(CycleOutcome::Stopped);
+                }
                 active_budget = active_budget.saturating_sub(attempt_elapsed);
                 if attempt < HTTP_MAX_RETRIES
                     && is_retryable_error(&err)
@@ -2338,7 +2354,7 @@ mod tests {
                             b"HTTP/1.1 200 OK\r\nContent-Length: 4096\r\nConnection: close\r\n\r\n",
                         )
                         .await;
-                    tokio::time::sleep(Duration::from_millis(350)).await;
+                    tokio::time::sleep(Duration::from_millis(450)).await;
                 }));
             }
             for h in handlers {
@@ -2377,5 +2393,45 @@ mod tests {
         .unwrap();
         assert!(matches!(tight_drain, CycleOutcome::Completed(Some(200), _)));
         slow_srv.await.unwrap();
+
+        // 4. Per-attempt timeout slicing reserves budget for shard rotation & fallback_http1 retries
+        assert_eq!(
+            attempt_timeout(Duration::from_secs(10), 0),
+            Duration::from_secs(6)
+        );
+        assert_eq!(
+            attempt_timeout(Duration::from_secs(10), HTTP_MAX_RETRIES),
+            Duration::from_secs(10)
+        );
+        assert_eq!(
+            attempt_timeout(Duration::from_millis(500), 0),
+            Duration::from_millis(500)
+        );
+
+        // 5. Stop signal arriving during a failing request suppresses spurious cycle errors
+        let drop_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let drop_addr = drop_listener.local_addr().unwrap();
+        let (tx_stop_err, mut rx_stop_err) = watch::channel(ControlSignal::Run);
+        let drop_srv = tokio::spawn(async move {
+            let (sock, _) = drop_listener.accept().await.unwrap();
+            let _ = tx_stop_err.send(ControlSignal::Stop);
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            drop(sock);
+        });
+        let stop_on_err = execute_http_cycle(
+            &pair,
+            &gate,
+            &mut rx_stop_err,
+            0,
+            3,
+            &format!("http://{drop_addr}/"),
+            None,
+            1_000,
+            1_000,
+        )
+        .await
+        .unwrap();
+        assert_eq!(stop_on_err, CycleOutcome::Stopped);
+        drop_srv.await.unwrap();
     }
 }
