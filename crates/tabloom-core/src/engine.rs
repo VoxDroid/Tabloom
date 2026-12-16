@@ -50,10 +50,11 @@ const HTTP_MAX_RETRIES: u32 = 2;
 const HTTP_MAX_RETRIES: u32 = 4;
 const RETRY_BACKOFF_MS: [u64; 4] = [80, 200, 500, 1_000];
 #[cfg(target_os = "android")]
-const MAX_BODY_DRAIN_BYTES: usize = 128 * 1024;
+const MAX_BODY_DRAIN_BYTES: usize = 512 * 1024;
 #[cfg(not(target_os = "android"))]
-const MAX_BODY_DRAIN_BYTES: usize = 256 * 1024;
-const BODY_DRAIN_TIMEOUT_MS: u64 = 300;
+const MAX_BODY_DRAIN_BYTES: usize = 1024 * 1024;
+const BODY_DRAIN_TIMEOUT_MS: u64 = 1_500;
+const MAX_RETRY_AFTER_MS: u64 = 30_000;
 const GRACEFUL_STOP_MS: u64 = 300;
 const STOP_DRAIN_CAP_MS: u64 = 2_500;
 
@@ -885,7 +886,8 @@ fn build_client_pair(
     }
     let shard_warmed = (0..shard_count).map(|_| AtomicBool::new(false)).collect();
     let shard_warmup_locks = (0..shard_count).map(|_| AsyncMutex::new(())).collect();
-    let fallback_http1 = build_http_client(timeout_ms, 0, proxy_url, resolver, true)?;
+    let fallback_http1 =
+        build_http_client(timeout_ms, pool_max.clamp(1, 16), proxy_url, resolver, true)?;
     Ok(HttpClientPair {
         primaries,
         shard_warmed,
@@ -925,9 +927,9 @@ fn build_http_client(
     } else {
         builder = builder
             .http2_adaptive_window(true)
-            .http2_keep_alive_interval(Some(Duration::from_secs(5)))
-            .http2_keep_alive_timeout(Duration::from_secs(4))
-            .http2_keep_alive_while_idle(true);
+            .http2_keep_alive_interval(Some(Duration::from_secs(20)))
+            .http2_keep_alive_timeout(Duration::from_secs(10))
+            .http2_keep_alive_while_idle(false);
     }
     if let Some(p) = proxy_url {
         let proxy_obj = reqwest::Proxy::all(p)
@@ -1236,6 +1238,38 @@ async fn send_with_stop_grace(
     }
 }
 
+fn is_transient_status(status: u16) -> bool {
+    matches!(status, 429 | 502 | 503 | 504)
+}
+
+fn parse_retry_after_ms(headers: &HeaderMap) -> Option<u64> {
+    let raw = headers
+        .get(reqwest::header::RETRY_AFTER)?
+        .to_str()
+        .ok()?
+        .trim();
+    let secs = raw.parse::<u64>().ok()?;
+    Some(secs.saturating_mul(1_000).min(MAX_RETRY_AFTER_MS))
+}
+
+async fn sleep_backoff_or_stop(
+    rx: &mut watch::Receiver<ControlSignal>,
+    sleep_dur: Duration,
+) -> bool {
+    let sleep_until = TokioInstant::now() + sleep_dur;
+    loop {
+        match timeout_at(sleep_until, rx.changed()).await {
+            Ok(Ok(())) => {
+                if *rx.borrow_and_update() == ControlSignal::Stop {
+                    return true;
+                }
+            }
+            Ok(Err(_)) => return true,
+            Err(_) => return false,
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn execute_http_cycle(
     pair: &HttpClientPair,
@@ -1265,6 +1299,11 @@ async fn execute_http_cycle(
             None
         };
 
+        let permit_deadline = TokioInstant::now() + permit_wait;
+        let Some(_permit) = acquire_permit_or_stop(gate, rx, permit_deadline).await? else {
+            return Ok(CycleOutcome::Stopped);
+        };
+
         let mut warmup_guard = if let Some(shard_idx) = primary_shard {
             let Some(guard) = acquire_warmup_or_stop(
                 &pair.shard_warmup_locks[shard_idx],
@@ -1280,13 +1319,11 @@ async fn execute_http_cycle(
             None
         };
 
-        let permit_deadline = TokioInstant::now() + permit_wait;
-        let Some(_permit) = acquire_permit_or_stop(gate, rx, permit_deadline).await? else {
-            return Ok(CycleOutcome::Stopped);
-        };
-
         let req_started = Instant::now();
-        let (attempt_res, stopped_during_send): (std::result::Result<u16, reqwest::Error>, bool) = {
+        let (attempt_res, stopped_during_send): (
+            std::result::Result<(u16, Option<u64>), reqwest::Error>,
+            bool,
+        ) = {
             let client = match primary_shard {
                 Some(shard_idx) => &pair.primaries[shard_idx],
                 None => &pair.fallback_http1,
@@ -1315,10 +1352,11 @@ async fn execute_http_cycle(
                         }
                     }
                     let status = resp.status().as_u16();
+                    let retry_after_ms = parse_retry_after_ms(resp.headers());
                     let mut drained: usize = 0;
                     let mut body_err: Option<reqwest::Error> = None;
-                    let drain_deadline =
-                        TokioInstant::now() + Duration::from_millis(BODY_DRAIN_TIMEOUT_MS);
+                    let drain_deadline = TokioInstant::now()
+                        + Duration::from_millis(BODY_DRAIN_TIMEOUT_MS).min(req_timeout);
                     loop {
                         match timeout_at(drain_deadline, resp.chunk()).await {
                             Ok(Ok(Some(chunk))) => {
@@ -1338,11 +1376,16 @@ async fn execute_http_cycle(
                     }
                     let res = match body_err {
                         Some(e) => Err(e),
-                        None => Ok(status),
+                        None => Ok((status, retry_after_ms)),
                     };
                     (res, stopped)
                 }
                 SendWithGrace::Response(Err(e), stopped) => {
+                    if let Some(shard_idx) = primary_shard {
+                        if is_retryable_error(&e) {
+                            pair.shard_warmed[shard_idx].store(false, Ordering::Release);
+                        }
+                    }
                     drop(warmup_guard);
                     (Err(e), stopped)
                 }
@@ -1355,11 +1398,33 @@ async fn execute_http_cycle(
 
         let attempt_elapsed = req_started.elapsed();
         match attempt_res {
-            Ok(status) => {
+            Ok((status, _retry_after_ms)) if !is_transient_status(status) => {
                 return Ok(CycleOutcome::Completed(
                     Some(status),
                     attempt_elapsed.as_secs_f64() * 1000.0,
                 ));
+            }
+            Ok((status, retry_after_ms)) => {
+                active_budget = active_budget.saturating_sub(attempt_elapsed);
+                if attempt < HTTP_MAX_RETRIES
+                    && active_budget > Duration::from_millis(MIN_RETRY_BUDGET_MS)
+                {
+                    let backoff = retry_after_ms
+                        .unwrap_or_else(|| retry_backoff_ms(attempt, worker_id, cycle));
+                    attempt += 1;
+                    let max_sleep =
+                        active_budget.saturating_sub(Duration::from_millis(MIN_RETRY_BUDGET_MS));
+                    let sleep_dur = Duration::from_millis(backoff).min(max_sleep);
+                    let sleep_started = Instant::now();
+                    if sleep_backoff_or_stop(rx, sleep_dur).await {
+                        return Ok(CycleOutcome::Stopped);
+                    }
+                    active_budget = active_budget.saturating_sub(sleep_started.elapsed());
+                    continue;
+                }
+                return Err(TabloomError::Network(format!(
+                    "Remote HTTP {status} (rate limited / upstream busy)"
+                )));
             }
             Err(err) => {
                 active_budget = active_budget.saturating_sub(attempt_elapsed);
@@ -1372,18 +1437,9 @@ async fn execute_http_cycle(
                     let max_sleep =
                         active_budget.saturating_sub(Duration::from_millis(MIN_RETRY_BUDGET_MS));
                     let sleep_dur = Duration::from_millis(backoff).min(max_sleep);
-                    let sleep_until = TokioInstant::now() + sleep_dur;
                     let sleep_started = Instant::now();
-                    loop {
-                        match timeout_at(sleep_until, rx.changed()).await {
-                            Ok(Ok(())) => {
-                                if *rx.borrow_and_update() == ControlSignal::Stop {
-                                    return Ok(CycleOutcome::Stopped);
-                                }
-                            }
-                            Ok(Err(_)) => return Ok(CycleOutcome::Stopped),
-                            Err(_) => break,
-                        }
+                    if sleep_backoff_or_stop(rx, sleep_dur).await {
+                        return Ok(CycleOutcome::Stopped);
                     }
                     active_budget = active_budget.saturating_sub(sleep_started.elapsed());
                     continue;
@@ -2621,7 +2677,7 @@ mod tests {
                             b"HTTP/1.1 200 OK\r\nContent-Length: 4096\r\nConnection: close\r\n\r\n",
                         )
                         .await;
-                    tokio::time::sleep(Duration::from_millis(450)).await;
+                    tokio::time::sleep(Duration::from_millis(1_700)).await;
                 }));
             }
             for h in handlers {
@@ -2751,5 +2807,166 @@ mod tests {
         .unwrap();
         assert_eq!(hd_out, CycleOutcome::Stopped);
         hang_srv.await.unwrap();
+    }
+    #[tokio::test]
+    async fn test_transient_429_retry_after_recovery_exhaustion_and_stop() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        assert!(is_transient_status(429));
+        assert!(is_transient_status(502));
+        assert!(is_transient_status(503));
+        assert!(is_transient_status(504));
+        assert!(!is_transient_status(200));
+        assert!(!is_transient_status(404));
+
+        let mut hdrs = HeaderMap::new();
+        assert_eq!(parse_retry_after_ms(&hdrs), None);
+        hdrs.insert(reqwest::header::RETRY_AFTER, HeaderValue::from_static("0"));
+        assert_eq!(parse_retry_after_ms(&hdrs), Some(0));
+        hdrs.insert(
+            reqwest::header::RETRY_AFTER,
+            HeaderValue::from_static("999"),
+        );
+        assert_eq!(parse_retry_after_ms(&hdrs), Some(MAX_RETRY_AFTER_MS));
+        hdrs.insert(
+            reqwest::header::RETRY_AFTER,
+            HeaderValue::from_static("bad"),
+        );
+        assert_eq!(parse_retry_after_ms(&hdrs), None);
+        hdrs.insert(
+            reqwest::header::RETRY_AFTER,
+            HeaderValue::from_bytes(&[0xff]).unwrap(),
+        );
+        assert_eq!(parse_retry_after_ms(&hdrs), None);
+
+        // 1. 429 with Retry-After: 0 followed by 200 OK recovers cleanly
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            for i in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 512];
+                let _ = sock.read(&mut buf).await;
+                let resp = if i == 0 {
+                    b"HTTP/1.1 429 Too Many Requests
+Retry-After: 0
+Content-Length: 0
+Connection: close
+
+"
+                    .as_slice()
+                } else {
+                    b"HTTP/1.1 200 OK
+Content-Length: 2
+Connection: close
+
+ok"
+                    .as_slice()
+                };
+                let _ = sock.write_all(resp).await;
+            }
+        });
+        let resolver = Arc::new(CachedDnsResolver::new(Duration::from_secs(60)));
+        let pair = build_client_pair(3_000, 4, 1, None, &resolver).unwrap();
+        let gate = Arc::new(Semaphore::new(4));
+        let (_tx, mut rx) = watch::channel(ControlSignal::Run);
+        let outcome = execute_http_cycle(
+            &pair,
+            &gate,
+            &mut rx,
+            0,
+            0,
+            &format!("http://{addr}/"),
+            None,
+            3_000,
+            1_000,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(outcome, CycleOutcome::Completed(Some(200), _)));
+        srv.await.unwrap();
+
+        // 2. Persistent 429 exhausts retries and returns explicit Remote HTTP 429 error
+        let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        let srv2 = tokio::spawn(async move {
+            for i in 0..=HTTP_MAX_RETRIES {
+                let (mut sock, _) = listener2.accept().await.unwrap();
+                let mut buf = [0u8; 512];
+                let _ = sock.read(&mut buf).await;
+                let resp = if i == 0 {
+                    b"HTTP/1.1 503 Service Unavailable
+Content-Length: 0
+Connection: close
+
+"
+                    .as_slice()
+                } else {
+                    b"HTTP/1.1 429 Too Many Requests
+Retry-After: 0
+Content-Length: 0
+Connection: close
+
+"
+                    .as_slice()
+                };
+                let _ = sock.write_all(resp).await;
+            }
+        });
+        let err = execute_http_cycle(
+            &pair,
+            &gate,
+            &mut rx,
+            0,
+            0,
+            &format!("http://{addr2}/"),
+            None,
+            3_000,
+            1_000,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.to_string().contains("Remote HTTP 429"));
+        srv2.await.unwrap();
+
+        // 3. Stop signal during 429 Retry-After sleep returns Stopped cleanly
+        let listener3 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr3 = listener3.local_addr().unwrap();
+        let srv3 = tokio::spawn(async move {
+            let (mut sock, _) = listener3.accept().await.unwrap();
+            let mut buf = [0u8; 512];
+            let _ = sock.read(&mut buf).await;
+            let _ = sock
+                .write_all(
+                    b"HTTP/1.1 429 Too Many Requests
+Retry-After: 5
+Content-Length: 0
+Connection: close
+
+",
+                )
+                .await;
+        });
+        let (tx3, mut rx3) = watch::channel(ControlSignal::Run);
+        let stopper = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(40)).await;
+            let _ = tx3.send(ControlSignal::Stop);
+        });
+        let stopped = execute_http_cycle(
+            &pair,
+            &gate,
+            &mut rx3,
+            0,
+            0,
+            &format!("http://{addr3}/"),
+            None,
+            5_000,
+            1_000,
+        )
+        .await
+        .unwrap();
+        assert_eq!(stopped, CycleOutcome::Stopped);
+        stopper.await.unwrap();
+        srv3.await.unwrap();
     }
 }

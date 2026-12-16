@@ -2,7 +2,7 @@
   import { onMount } from "svelte";
   import { invoke } from "@tauri-apps/api/core";
   import { createMockApi, createTauriApi, type TabloomApi } from "./lib/api";
-  import { BLENDER_ICONS } from "./lib/icons";
+  import { STUDIO_SVG_ICONS } from "./lib/icons";
   import { t } from "./lib/i18n";
   import { applyTheme, clampFontSize, STUDIO_THEMES } from "./lib/themes";
   import {
@@ -344,7 +344,7 @@
     }
   }
 
-  const navItems: { id: NavTab; icon: keyof typeof BLENDER_ICONS; label: () => string }[] = [
+  const navItems: { id: NavTab; icon: keyof typeof STUDIO_SVG_ICONS; label: () => string }[] = [
     { id: "deck", icon: "deck", label: () => dict.navDeck },
     { id: "profiles", icon: "profiles", label: () => dict.navProfiles },
     { id: "engine", icon: "engine", label: () => dict.navEngine },
@@ -354,7 +354,7 @@
     { id: "about", icon: "about", label: () => dict.navAbout },
   ];
 
-  const engineModes: { id: EngineMode; icon: keyof typeof BLENDER_ICONS; label: () => string }[] = [
+  const engineModes: { id: EngineMode; icon: keyof typeof STUDIO_SVG_ICONS; label: () => string }[] = [
     { id: "http_turbo", icon: "turbo", label: () => dict.httpTurbo },
     { id: "pooled_cdp", icon: "cdp", label: () => dict.pooledCdp },
     { id: "dedicated_window", icon: "deck", label: () => dict.dedicatedWindow },
@@ -364,7 +364,7 @@
 <div class="studio-shell">
   <aside class="studio-rail">
     <div class="brand-plate">
-      <img src={BLENDER_ICONS.logo} alt="Tabloom Logo" />
+      <span class="ico-wrap ico-brand" aria-hidden="true">{@html STUDIO_SVG_ICONS.logo}</span>
       <div>
         <div class="brand-title">{dict.appTitle}</div>
         <div class="brand-sub">v2.0 • {platformCaps?.platform.toUpperCase() ?? "STUDIO"}</div>
@@ -384,7 +384,7 @@
             }
           }}
         >
-          <img src={BLENDER_ICONS[item.icon]} alt="" />
+          <span class="ico-wrap" aria-hidden="true">{@html STUDIO_SVG_ICONS[item.icon]}</span>
           <span>{item.label()}</span>
         </button>
       {/each}
@@ -408,20 +408,20 @@
       <section class="cel-panel">
         <div class="cel-header">
           <div class="cel-title">
-            <img src={BLENDER_ICONS.deck} alt="" />
+            <span class="ico-wrap" aria-hidden="true">{@html STUDIO_SVG_ICONS.deck}</span>
             <span>{activeProfile.name}</span>
           </div>
           <div style="display:flex; gap:8px; flex-wrap:wrap;">
             <button class="cel-btn primary" disabled={actionBusy || snapshot.running} onclick={handleStart}>
-              <img src={BLENDER_ICONS.play} alt="" />
+              <span class="ico-wrap ico-sm" aria-hidden="true">{@html STUDIO_SVG_ICONS.play}</span>
               {dict.start}
             </button>
             <button class="cel-btn warn" disabled={actionBusy || !snapshot.running} onclick={handlePauseResume}>
-              <img src={BLENDER_ICONS.pause} alt="" />
+              <span class="ico-wrap ico-sm" aria-hidden="true">{@html STUDIO_SVG_ICONS.pause}</span>
               {snapshot.paused ? dict.resume : dict.pause}
             </button>
             <button class="cel-btn danger" disabled={actionBusy || !snapshot.running} onclick={handleStop}>
-              <img src={BLENDER_ICONS.stop} alt="" />
+              <span class="ico-wrap ico-sm" aria-hidden="true">{@html STUDIO_SVG_ICONS.stop}</span>
               {dict.stop}
             </button>
           </div>
@@ -543,7 +543,7 @@
       <section class="cel-panel">
         <div class="cel-header">
           <div class="cel-title">
-            <img src={BLENDER_ICONS.turbo} alt="" />
+            <span class="ico-wrap" aria-hidden="true">{@html STUDIO_SVG_ICONS.turbo}</span>
             <span>{dict.workerMatrix} ({snapshot.workers.length})</span>
           </div>
           {#if totalWorkerPages > 1}
@@ -574,7 +574,7 @@
       <section class="cel-panel">
         <div class="cel-header">
           <div class="cel-title">
-            <img src={BLENDER_ICONS.profiles} alt="" />
+            <span class="ico-wrap" aria-hidden="true">{@html STUDIO_SVG_ICONS.profiles}</span>
             <span>{dict.navProfiles}</span>
           </div>
           <div style="display:flex; gap:8px; flex-wrap:wrap;">
@@ -590,7 +590,7 @@
         </div>
         <div style="margin-bottom: 12px;">
           <label class="field-label" for="profile-name-in">{dict.profileName}</label>
-          <input
+          <input type="text"
             id="profile-name-in"
             class="cel-input"
             value={activeProfile.name}
@@ -613,7 +613,7 @@
               }}
             >
               <div>{prof.name}</div>
-              <div style="font-size:0.8em; color:var(--text-muted);">
+              <div style="font-size:0.8em; color:var(--muted);">
                 {prof.concurrency}x • {prof.engine_mode} • {prof.urls.length} URL(s)
               </div>
             </button>
@@ -626,7 +626,7 @@
       <section class="cel-panel">
         <div class="cel-header">
           <div class="cel-title">
-            <img src={BLENDER_ICONS.engine} alt="" />
+            <span class="ico-wrap" aria-hidden="true">{@html STUDIO_SVG_ICONS.engine}</span>
             <span>{dict.engineMode}</span>
           </div>
         </div>
@@ -639,7 +639,7 @@
               class:active={activeProfile.engine_mode === m.id}
               onclick={() => updateActiveProfile((p) => { p.engine_mode = m.id; })}
             >
-              <img src={BLENDER_ICONS[m.icon]} alt="" style="width:36px; height:36px;" />
+              <span class="ico-wrap ico-mode" aria-hidden="true">{@html STUDIO_SVG_ICONS[m.icon]}</span>
               <span>{m.label()}</span>
             </button>
           {/each}
@@ -651,7 +651,7 @@
 
         <div style="margin-top: 14px;">
           <label class="field-label" for="cdp-ep">{dict.cdpEndpointLabel}</label>
-          <input
+          <input type="text"
             id="cdp-ep"
             class="cel-input"
             placeholder="ws://127.0.0.1:9222/devtools/browser/..."
@@ -667,7 +667,7 @@
       <section class="cel-panel">
         <div class="cel-header">
           <div class="cel-title">
-            <img src={BLENDER_ICONS.proxy} alt="" />
+            <span class="ico-wrap" aria-hidden="true">{@html STUDIO_SVG_ICONS.proxy}</span>
             <span>{dict.resourceBlocker} & {dict.proxyPool}</span>
           </div>
         </div>
@@ -715,7 +715,7 @@
       <section class="cel-panel">
         <div class="cel-header">
           <div class="cel-title">
-            <img src={BLENDER_ICONS.cdp} alt="" />
+            <span class="ico-wrap" aria-hidden="true">{@html STUDIO_SVG_ICONS.cdp}</span>
             <span>{dict.browserFlags}</span>
           </div>
         </div>
@@ -736,7 +736,7 @@
       <section class="cel-panel">
         <div class="cel-header">
           <div class="cel-title">
-            <img src={BLENDER_ICONS.telemetry} alt="" />
+            <span class="ico-wrap" aria-hidden="true">{@html STUDIO_SVG_ICONS.telemetry}</span>
             <span>{dict.navTelemetry} & {dict.guardrails}</span>
           </div>
         </div>
@@ -799,7 +799,7 @@
         <section class="cel-panel">
           <div class="cel-header">
             <div class="cel-title">
-              <img src={BLENDER_ICONS.platform} alt="" />
+              <span class="ico-wrap" aria-hidden="true">{@html STUDIO_SVG_ICONS.platform}</span>
               <span>{dict.platformCaps} ({platformCaps.platform.toUpperCase()})</span>
             </div>
           </div>
@@ -816,7 +816,7 @@
       <section class="cel-panel">
         <div class="cel-header">
           <div class="cel-title">
-            <img src={BLENDER_ICONS.logs} alt="" />
+            <span class="ico-wrap" aria-hidden="true">{@html STUDIO_SVG_ICONS.logs}</span>
             <span>{dict.navLogs}</span>
           </div>
           <div style="display:flex; gap:8px; flex-wrap:wrap;">
@@ -842,7 +842,7 @@
             </button>
           </div>
         </div>
-        <input
+        <input type="text"
           class="cel-input"
           style="margin-bottom:10px;"
           aria-label={dict.filterLogsPlaceholder}
@@ -874,7 +874,7 @@
       <section class="cel-panel">
         <div class="cel-header">
           <div class="cel-title">
-            <img src={BLENDER_ICONS.settings} alt="" />
+            <span class="ico-wrap" aria-hidden="true">{@html STUDIO_SVG_ICONS.settings}</span>
             <span>{dict.themeLabel}</span>
           </div>
         </div>
@@ -959,10 +959,10 @@
 
     {#if activeTab === "about"}
       <section class="cel-panel" style="display:flex; gap:18px; align-items:center; flex-wrap:wrap;">
-        <img src={BLENDER_ICONS.logo} alt="Tabloom Emblem" style="width:120px; height:120px;" />
+        <span class="ico-wrap ico-hero" role="img" aria-label="Tabloom Emblem">{@html STUDIO_SVG_ICONS.logo}</span>
         <div>
           <h2 style="margin:0 0 6px;">{dict.appTitle} v2.0.0</h2>
-          <p style="margin:0 0 8px; color:var(--text-muted);">{dict.subtitle}</p>
+          <p style="margin:0 0 8px; color:var(--muted);">{dict.subtitle}</p>
           <p style="margin:0;">{dict.aboutSummary}</p>
         </div>
       </section>

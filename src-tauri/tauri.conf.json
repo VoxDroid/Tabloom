@@ -12,7 +12,7 @@
   "app": {
     "windows": [
       {
-        "title": "Tabloom — 100x Studio Instrument",
+        "title": "Tabloom — Studio Instrument",
         "width": 1220,
         "height": 780,
         "minWidth": 900,
@@ -35,7 +35,7 @@
       "icons/icon.ico"
     ],
     "android": {
-      "versionCode": 2000006
+      "versionCode": 2000007
     }
   }
 }
