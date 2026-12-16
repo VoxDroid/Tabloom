@@ -1,6 +1,6 @@
 # Contributing to Tabloom
 
-Thank you for your interest in contributing to **Tabloom**! Contributions are welcome across Rust core engine work, Svelte 5 UI polish, Blender icon assets, documentation, translations, and testing.
+Thank you for your interest in contributing to **Tabloom**! Contributions are welcome across Rust core engine work, Svelte 5 UI polish, 2D SVG icons, documentation, translations, and testing.
 
 ## Table of Contents
 
@@ -30,7 +30,6 @@ All contributors are expected to follow the [Code of Conduct](CODE_OF_CONDUCT.md
      sudo apt-get update && sudo apt-get install -y \
        libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
      ```
-   - **Optional (Icon Pipeline)**: Blender 4.x to regenerate assets via `blender --background --python scripts/blender/render_icons.py`
 
 3. **Install Frontend Dependencies & Run Locally**:
    ```bash
@@ -66,7 +65,7 @@ Then push your branch and open a PR using the repository's Pull Request template
 
 - **Rust**: Format with `cargo fmt`, keep `cargo clippy --workspace --all-targets -- -D warnings` clean, and maintain **100% line coverage** in `tabloom-core` and `tabloom-cli`.
 - **Svelte 5 / TypeScript**: Pass `npm run check` with zero errors/warnings and maintain **100% Vitest coverage** across `src/lib/`.
-- **Visual Assets**: Keep UI styling aligned with Tabloom's Cel-Shaded Studio Instrument design system (ink outlines, cel-offset shadows, headless Blender-rendered icons).
+- **Visual Assets**: Keep UI styling aligned with Tabloom's hairline-divided studio canvas, WCAG 2.1 AA theme tokens, self-hosted `JetBrainsMono Nerd Font` typography, and 2D smooth-outlined inline SVG icons (`src/lib/icons.ts`).
 - **Commits**: Use clear conventional commit messages (e.g., `feat(engine): ...`, `fix(cdp): ...`, `docs(readme): ...`).
 
 ## Reporting Bugs & Suggesting Features

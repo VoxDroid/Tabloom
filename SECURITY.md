@@ -6,7 +6,7 @@ The security of **Tabloom** is a top priority. This document outlines supported 
 
 | Version | Status |
 | :--- | :--- |
-| `v2.x` (`v2.0.0-beta.1`+, Latest) | ✅ Actively supported |
+| `v2.x` (`v2.0.0`+, Latest) | ✅ Actively supported |
 | `v1.x` (Legacy Advanced Tab Manager) | ❌ Retired — removed from Releases; please upgrade to v2 |
 
 Download the latest release and verify `SHA256SUMS.txt` from [GitHub Releases](https://github.com/VoxDroid/Tabloom/releases/latest).
@@ -28,7 +28,7 @@ For non-sensitive security hardening suggestions, you may also use the **Securit
 
 ## Security Practices
 
-- **Memory-Safe Async Core**: Engine execution, WebSocket CDP framing, proxy URI validation, and config deserialization are implemented in safe Rust (`crates/tabloom-core`) with bounded response body draining (`16 MiB`) and per-cycle timeouts.
+- **Memory-Safe Async Core**: Engine execution, WebSocket CDP framing, proxy URI validation, and config deserialization are implemented in safe Rust (`crates/tabloom-core`) with bounded response body draining (`512 KiB` on Android / `1 MiB` on desktop, `1,500 ms` drain timeout) and per-cycle timeouts.
 - **Tauri v2 CSP & Capability Scoping**: Frontend-to-backend permissions are explicitly declared in `src-tauri/capabilities/default.json`, and `src-tauri/tauri.conf.json` enforces a strict Content Security Policy (`default-src 'self'`).
 - **Scoped Android Network Security**: The Android APK uses `res/xml/network_security_config.xml` with cleartext disabled globally and permitted only for loopback/emulator targets (`localhost`, `127.0.0.1`, `10.0.2.2`).
 - **Automatic Credential Redaction**: Proxy and target URL credentials (`user:pass@host`) are redacted before entering ring-buffer logs or worker snapshots. Users should still review exported logs before sharing them publicly.
