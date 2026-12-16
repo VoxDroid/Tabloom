@@ -4,6 +4,42 @@
    WCAG 2.1 AA Verified: text >= 5.1:1, accent-ink >= 6.8:1, borders >= 3.3:1
    ============================================================================ */
 
+@font-face {
+  font-family: "JetBrainsMono Nerd Font";
+  src: local("JetBrainsMonoNerdFont-Regular"), local("JetBrainsMono Nerd Font Regular"),
+    url("./lib/assets/fonts/JetBrainsMonoNerdFont-Regular.woff2") format("woff2");
+  font-weight: 400;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "JetBrainsMono Nerd Font";
+  src: local("JetBrainsMonoNerdFont-Medium"), local("JetBrainsMono Nerd Font Medium"),
+    url("./lib/assets/fonts/JetBrainsMonoNerdFont-Medium.woff2") format("woff2");
+  font-weight: 500;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "JetBrainsMono Nerd Font";
+  src: local("JetBrainsMonoNerdFont-SemiBold"), local("JetBrainsMono Nerd Font SemiBold"),
+    url("./lib/assets/fonts/JetBrainsMonoNerdFont-SemiBold.woff2") format("woff2");
+  font-weight: 600;
+  font-style: normal;
+  font-display: swap;
+}
+
+@font-face {
+  font-family: "JetBrainsMono Nerd Font";
+  src: local("JetBrainsMonoNerdFont-Bold"), local("JetBrainsMono Nerd Font Bold"),
+    url("./lib/assets/fonts/JetBrainsMonoNerdFont-Bold.woff2") format("woff2");
+  font-weight: 700;
+  font-style: normal;
+  font-display: swap;
+}
+
 :root,
 [data-theme="dark_navy"] {
   /* Sumi Ink & Celadon (Default Dark) */
