@@ -1,11 +1,11 @@
 import tabloomLogo from "./assets/icons/tabloom_logo.png";
 
 export const STUDIO_SVG_ICONS = {
-  logo: `<svg class="ico" viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="2.0" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-    <path d="M16.2 7.5H23.6C25.5 7.5 27 9 27 10.9V20.6C27 22.5 25.5 24 23.6 24H23" stroke="var(--accent)"/>
-    <path d="M5 11.5V9.4C5 7.8 6.3 6.5 7.9 6.5H13.1C14.2 6.5 15.2 7.1 15.7 8.1L16.7 10H20.1C21.7 10 23 11.3 23 12.9V22.6C23 24.2 21.7 25.5 20.1 25.5H7.9C6.3 25.5 5 24.2 5 22.6V11.5Z" fill="currentColor" fill-opacity="0.06"/>
-    <circle cx="9.2" cy="9.8" r="1.05" fill="var(--accent)" stroke="none"/>
-    <path d="M9.0 18.2C10.9 15.8 12.9 15.8 14.5 18.0C16.1 20.2 17.6 20.2 19.2 17.8" stroke="var(--accent)" stroke-width="2.1"/>
+  logo: `<svg class="ico" viewBox="0 0 64 64" fill="none" stroke="currentColor" stroke-width="4.0" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+    <path d="M32.4 15H47.2C51 15 54 18 54 21.8V41.2C54 45 51 48 47.2 48H46" stroke="var(--accent)"/>
+    <path d="M10 23V18.8C10 15.6 12.6 13 15.8 13H26.2C28.4 13 30.4 14.2 31.4 16.2L33.4 20H40.2C43.4 20 46 22.6 46 25.8V45.2C46 48.4 43.4 51 40.2 51H15.8C12.6 51 10 48.4 10 45.2V23Z" fill="currentColor" fill-opacity="0.06"/>
+    <circle cx="18.4" cy="19.6" r="2.1" fill="var(--accent)" stroke="none"/>
+    <path d="M18 36.4C21.8 31.6 25.8 31.6 29 36C32.2 40.4 35.2 40.4 38.4 35.6" stroke="var(--accent)" stroke-width="4.2"/>
   </svg>`,
   deck: `<svg class="ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
     <path d="M12 3.25A8.75 8.75 0 1 1 5.2 17.5" fill="currentColor" fill-opacity="0.06"/>
