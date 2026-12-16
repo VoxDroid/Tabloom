@@ -2,12 +2,24 @@
 
 All notable changes to **Tabloom** (formerly *Advanced Tab Manager*) are documented in this file.
 
-## Unreleased
+## v2.0.0 (2026-12-16) — Latest
+
+Stable v2.0.0 release with HTTP/2 core engine hardening, a hairline-divided studio UI redesign, self-hosted typography, and flat 2D inline SVG icons.
+
+### Engine Hardening (`crates/tabloom-core`)
+- **Bounded Drain & Timeouts**: Configured `MAX_BODY_DRAIN_BYTES` (`512 KiB` Android / `1 MiB` desktop) with a `1,500 ms` `BODY_DRAIN_TIMEOUT_MS` clamped to the request timeout.
+- **HTTP/2 & Fallback Pooling**: Pooled the `fallback_http1` client (`pool_max.clamp(1, 16)`), tuned HTTP/2 keep-alive (`interval = 20s`, `timeout = 10s`, `while_idle = false`), and reordered semaphore permit acquisition before shard warmup.
+- **Transient Retry & Backoff**: Added `is_transient_status` (`429`, `502`, `503`, `504`), `parse_retry_after_ms` capped at `30,000 ms`, and `sleep_backoff_or_stop` for responsive cancellation.
+
+### UI/UX Redesign & Icons
+- **Hairline-Divided Studio Canvas**: Unified all 7 workspaces across all 6 WCAG 2.1 AA verified themes (`dark_navy`, `light_blue`, `dark_green`, `light_green`, `soft_pink`, `soft_lavender`).
+- **Self-Hosted Typography**: Bundled 4 `JetBrainsMono Nerd Font` (`woff2`) weights in `src/lib/assets/fonts/` with `@font-face` declarations, eliminating external font CDNs under Tauri's strict `'self'` CSP.
+- **2D Studio SVG Icons**: Replaced 3D icons with 15 flat 2D smooth-outlined inline SVGs (`src/lib/icons.ts`) and regenerated all desktop, Android, and `.ico` app icons.
 
 ### Security & Hardening
 - **Content Security Policy**: Configured strict CSP in `src-tauri/tauri.conf.json` (`default-src 'self'`, no unsafe script execution).
 - **Credential Redaction**: Redacted embedded userinfo credentials in proxy and target URLs before logging or exposing worker snapshots.
-- **Bounded HTTP & CDP Safety**: Added per-cycle deadline enforcement, `16 MiB` bounded response body draining, singleflight TTL DNS caching, and CDP handshake/response timeouts.
+- **Bounded HTTP & CDP Safety**: Added per-cycle deadline enforcement, singleflight TTL DNS caching, and CDP handshake/response timeouts.
 - **Android Network & Page-Size Compliance**: Upgraded release builds to Android API 35 (`build-tools;35.0.0`, NDK 27), enabled 16 KB ELF page-size alignment (`zipalign -P 16`), replaced global `usesCleartextTraffic` with a scoped `network_security_config.xml` (`localhost`, `127.0.0.1`, `10.0.2.2`), and enforced fail-fast signing secret checks on tagged releases.
 
 ### Changed & Fixed
@@ -17,7 +29,14 @@ All notable changes to **Tabloom** (formerly *Advanced Tab Manager*) are documen
 
 ---
 
-## v2.0.0-beta.1 (2026-12-12) — Latest
+## v2.0.0-beta.2 (2026-12-15)
+
+- **Android Launch & Layout Fixes**: Fixed Android launch crash (`async fn start_job` for Tokio runtime) and system navigation bar overlap (`WindowInsetsCompat` in `MainActivity.kt` + CSS safe-area insets).
+- **Persistent Android Signing**: Configured persistent keystore signing (`v1`/`v2`/`v3`) for release APKs.
+
+---
+
+## v2.0.0-beta.1 (2026-12-12)
 
 Complete ground-up architectural revamp from Python/PyQt6/Selenium to **Rust + Tauri v2 + Svelte 5**, engineered for 100x+ concurrency, small memory footprint, and cross-platform reach.
 
@@ -28,7 +47,7 @@ Complete ground-up architectural revamp from Python/PyQt6/Selenium to **Rust + T
   - `dedicated_window` mode and Android **Remote CDP Bridge** (`ws://` / `wss://`).
 - **Live Telemetry & Guardrails**: Real-time CPU/RAM monitoring via `sysinfo` with safe concurrency recommendations.
 - **Headless VPS CLI (`crates/tabloom-cli`)**: Standalone `tabloom-cli` (`info`, `run`, `run-profile`) for 24/7 server execution.
-- **Cross-Platform UI (`src/App.svelte`)**: Svelte 5 interface with 7 workspaces (`Deck`, `Profiles`, `Engine`, `Telemetry`, `Logs`, `Settings`, `About`) and custom headless Blender-generated icons (`scripts/blender/render_icons.py`).
+- **Cross-Platform UI (`src/App.svelte`)**: Initial Svelte 5 interface with 7 workspaces (`Deck`, `Profiles`, `Engine`, `Telemetry`, `Logs`, `Settings`, `About`).
 - **Full v1 Feature Parity & Migration**: All 6 themes (`dark_navy`, `light_blue`, `dark_green`, `light_green`, `soft_pink`, `soft_lavender`), all 5 languages (`en`, `ja`, `ko`, `zh`, `fil`), all 9 Chromium flags, and automatic v1 JSON settings import.
 - **100% Test Coverage & Cross-Platform Release CI**:
   - `ci-v2.yml` enforcing 100.00% Rust line coverage (`--fail-under-lines 100`), 100% Svelte Vitest coverage, zero Clippy warnings, and Tauri v2 checks across Linux, macOS, and Windows.

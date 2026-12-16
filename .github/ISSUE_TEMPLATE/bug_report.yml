@@ -82,7 +82,7 @@ body:
     attributes:
       label: Tabloom Version
       description: What version of Tabloom are you using?
-      placeholder: e.g., v2.0.0-beta.1
+      placeholder: e.g., v2.0.0
     validations:
       required: false
   - type: textarea

@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   verify-assets:
-    name: Verify Blender Studio Assets
+    name: Verify Studio Icon Assets
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -61,7 +61,7 @@ jobs:
               assert os.path.isfile(p), f"Missing {p}"
               iw, ih, ict = read_png_info(p)
               assert ict == 6, f"{p} must be RGBA (color_type=6), got {ict}"
-          print(f"Verified {len(required_tauri)} Tauri/Android assets and {len(required_ui)} Blender UI icons.")
+          print(f"Verified {len(required_tauri)} Tauri/Android assets and {len(required_ui)} UI icon assets.")
           EOF
 
   rust-core-and-cli:
