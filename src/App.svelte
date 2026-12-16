@@ -590,7 +590,7 @@
         </div>
         <div style="margin-bottom: 12px;">
           <label class="field-label" for="profile-name-in">{dict.profileName}</label>
-          <input
+          <input type="text"
             id="profile-name-in"
             class="cel-input"
             value={activeProfile.name}
@@ -613,7 +613,7 @@
               }}
             >
               <div>{prof.name}</div>
-              <div style="font-size:0.8em; color:var(--text-muted);">
+              <div style="font-size:0.8em; color:var(--muted);">
                 {prof.concurrency}x • {prof.engine_mode} • {prof.urls.length} URL(s)
               </div>
             </button>
@@ -651,7 +651,7 @@
 
         <div style="margin-top: 14px;">
           <label class="field-label" for="cdp-ep">{dict.cdpEndpointLabel}</label>
-          <input
+          <input type="text"
             id="cdp-ep"
             class="cel-input"
             placeholder="ws://127.0.0.1:9222/devtools/browser/..."
@@ -842,7 +842,7 @@
             </button>
           </div>
         </div>
-        <input
+        <input type="text"
           class="cel-input"
           style="margin-bottom:10px;"
           aria-label={dict.filterLogsPlaceholder}
@@ -959,10 +959,10 @@
 
     {#if activeTab === "about"}
       <section class="cel-panel" style="display:flex; gap:18px; align-items:center; flex-wrap:wrap;">
-        <span class="ico-wrap ico-hero" aria-label="Tabloom Emblem">{@html STUDIO_SVG_ICONS.logo}</span>
+        <span class="ico-wrap ico-hero" role="img" aria-label="Tabloom Emblem">{@html STUDIO_SVG_ICONS.logo}</span>
         <div>
           <h2 style="margin:0 0 6px;">{dict.appTitle} v2.0.0</h2>
-          <p style="margin:0 0 8px; color:var(--text-muted);">{dict.subtitle}</p>
+          <p style="margin:0 0 8px; color:var(--muted);">{dict.subtitle}</p>
           <p style="margin:0;">{dict.aboutSummary}</p>
         </div>
       </section>
