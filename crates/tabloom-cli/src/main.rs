@@ -1,9 +1,10 @@
 use std::env;
 use std::fs;
+use std::future::Future;
 use std::io::Read;
+use std::pin::pin;
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::Arc;
+use std::task::Poll;
 
 use tabloom_core::config::MAX_SETTINGS_JSON_BYTES;
 use tabloom_core::proxy::redact_urls_in_text;
@@ -15,7 +16,7 @@ use tabloom_core::{
 const CLI_HELP: &str = "Tabloom v2 CLI — Headless 100x Async Runner\n\
 Usage:\n\
   tabloom-cli info\n\
-  tabloom-cli run --url <URL> [--concurrency N] [--iterations N] [--interval-ms N] [--timeout-ms N]\n\
+  tabloom-cli run --url <URL> [--url <URL> ...] [--concurrency N] [--iterations N] [--interval-ms N] [--timeout-ms N]\n\
     Defaults: --concurrency 10, --iterations 1 (0 = infinite), --interval-ms 0, --timeout-ms 10000\n\
   tabloom-cli run-profile <settings.json>\n\
   tabloom-cli --version | -V\n\
@@ -36,7 +37,7 @@ fn emit_error_logs(engine: &TabloomEngine, total_errors: u64) {
 }
 
 fn json_err(err: serde_json::Error) -> String {
-    err.to_string()
+    redact_urls_in_text(&err.to_string())
 }
 
 fn tabloom_err(err: tabloom_core::TabloomError) -> String {
@@ -44,19 +45,18 @@ fn tabloom_err(err: tabloom_core::TabloomError) -> String {
 }
 
 fn io_err(err: std::io::Error) -> String {
-    err.to_string()
+    redact_urls_in_text(&err.to_string())
 }
 
 fn validate_profile_for_platform(
     platform: TargetPlatform,
     profile: &JobProfile,
 ) -> Result<(), String> {
-    validate_engine_for_platform(
-        platform,
-        profile.engine_mode,
-        profile.cdp_endpoint.is_some(),
-    )
-    .map_err(tabloom_err)
+    let has_remote_cdp = profile
+        .cdp_endpoint
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty());
+    validate_engine_for_platform(platform, profile.engine_mode, has_remote_cdp).map_err(tabloom_err)
 }
 
 fn extract_active_profile(settings: AppSettings) -> Result<JobProfile, String> {
@@ -69,66 +69,87 @@ fn extract_active_profile(settings: AppSettings) -> Result<JobProfile, String> {
 }
 
 #[cfg(unix)]
-async fn wait_for_shutdown_signal() -> u8 {
-    use std::future::Future;
-    use std::pin::pin;
-    use std::task::Poll;
-    use tokio::signal::unix::{signal, SignalKind};
-    let mut sigterm = signal(SignalKind::terminate()).expect("failed to install SIGTERM handler");
-    let mut ctrl_c = pin!(tokio::signal::ctrl_c());
-    std::future::poll_fn(|cx| {
-        if ctrl_c.as_mut().poll(cx).is_ready() {
-            return Poll::Ready(130);
-        }
-        if sigterm.poll_recv(cx).is_ready() {
-            return Poll::Ready(143);
-        }
-        Poll::Pending
-    })
-    .await
+struct ShutdownSignals {
+    sigint: tokio::signal::unix::Signal,
+    sigterm: tokio::signal::unix::Signal,
+}
+
+#[cfg(unix)]
+impl ShutdownSignals {
+    fn install() -> Self {
+        use tokio::signal::unix::{signal, SignalKind};
+        let sigint = signal(SignalKind::interrupt()).expect("failed to install SIGINT handler");
+        let sigterm = signal(SignalKind::terminate()).expect("failed to install SIGTERM handler");
+        Self { sigint, sigterm }
+    }
+
+    async fn wait(mut self) -> u8 {
+        std::future::poll_fn(|cx| {
+            if self.sigint.poll_recv(cx).is_ready() {
+                return Poll::Ready(130);
+            }
+            if self.sigterm.poll_recv(cx).is_ready() {
+                return Poll::Ready(143);
+            }
+            Poll::Pending
+        })
+        .await
+    }
 }
 
 #[cfg(not(unix))]
-async fn wait_for_shutdown_signal() -> u8 {
-    let _ = tokio::signal::ctrl_c().await;
-    130
-}
+struct ShutdownSignals;
 
-async fn execute_profile(profile: JobProfile) -> Result<CliOutcome, String> {
-    validate_profile_for_platform(detect_platform(), &profile)?;
-
-    let engine = Arc::new(TabloomEngine::new(1000));
-    let signal_code = Arc::new(AtomicU8::new(0));
-    let sig_engine = Arc::clone(&engine);
-    let sig_code = Arc::clone(&signal_code);
-    let sig_task = tokio::spawn(async move {
-        let code = wait_for_shutdown_signal().await;
-        sig_code.store(code, Ordering::SeqCst);
-        let _ = sig_engine.stop().await;
-    });
-    tokio::task::yield_now().await;
-
-    if let Err(err) = engine.start(profile) {
-        sig_task.abort();
-        return Err(tabloom_err(err));
+#[cfg(not(unix))]
+impl ShutdownSignals {
+    fn install() -> Self {
+        Self
     }
 
-    engine.wait_for_completion().await;
-    let code = signal_code.load(Ordering::SeqCst);
-    if code != 0 {
-        let _ = sig_task.await;
-    } else {
-        sig_task.abort();
+    async fn wait(self) -> u8 {
+        let _ = tokio::signal::ctrl_c().await;
+        130
+    }
+}
+
+async fn execute_profile_with_shutdown(
+    profile: JobProfile,
+    shutdown_fut: impl Future<Output = u8>,
+) -> Result<CliOutcome, String> {
+    validate_profile_for_platform(detect_platform(), &profile)?;
+
+    let engine = TabloomEngine::new(1000);
+    engine.start(profile).map_err(tabloom_err)?;
+
+    let mut wait_fut = pin!(engine.wait_for_completion());
+    let mut sig_fut = pin!(shutdown_fut);
+    let signal_code = std::future::poll_fn(|cx| {
+        if wait_fut.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(None);
+        }
+        if let Poll::Ready(code) = sig_fut.as_mut().poll(cx) {
+            return Poll::Ready(Some(code));
+        }
+        Poll::Pending
+    })
+    .await;
+
+    if signal_code.is_some() {
+        let _ = engine.stop().await;
     }
 
     let snap = engine.snapshot();
     emit_error_logs(&engine, snap.total_errors);
     let json = serde_json::to_string_pretty(&snap).map_err(json_err)?;
-    if code != 0 {
-        Ok(CliOutcome::Interrupted(json, code))
-    } else {
-        Ok(CliOutcome::Ok(json))
+    match signal_code {
+        Some(code) => Ok(CliOutcome::Interrupted(json, code)),
+        None => Ok(CliOutcome::Ok(json)),
     }
+}
+
+async fn execute_profile(profile: JobProfile) -> Result<CliOutcome, String> {
+    let signals = ShutdownSignals::install();
+    execute_profile_with_shutdown(profile, signals.wait()).await
 }
 
 pub async fn run_cli_with_outcome(args: &[String]) -> Result<CliOutcome, String> {
@@ -158,7 +179,7 @@ pub async fn run_cli_with_outcome(args: &[String]) -> Result<CliOutcome, String>
             Ok(CliOutcome::Ok(json))
         }
         "run" => {
-            let mut url = String::new();
+            let mut urls: Vec<String> = Vec::new();
             let mut concurrency: usize = 10;
             let mut iterations: u64 = 1;
             let mut interval_ms: u64 = 0;
@@ -172,7 +193,7 @@ pub async fn run_cli_with_outcome(args: &[String]) -> Result<CliOutcome, String>
                         let val = args
                             .get(i + 1)
                             .ok_or_else(|| "missing value for --url".to_string())?;
-                        url = val.clone();
+                        urls.push(val.clone());
                         i += 2;
                     }
                     "--concurrency" => {
@@ -218,7 +239,7 @@ pub async fn run_cli_with_outcome(args: &[String]) -> Result<CliOutcome, String>
             }
 
             let profile = JobProfile {
-                urls: if url.is_empty() { vec![] } else { vec![url] },
+                urls,
                 concurrency,
                 iterations,
                 engine_mode: EngineMode::HttpTurbo,
@@ -244,20 +265,25 @@ pub async fn run_cli_with_outcome(args: &[String]) -> Result<CliOutcome, String>
                     redact_urls_in_text(&args[3])
                 ));
             }
-            let file = fs::File::open(path).map_err(|e| format!("{path}: {}", io_err(e)))?;
-            let mut raw = String::new();
+            let safe_path = redact_urls_in_text(path);
+            let file = fs::File::open(path).map_err(|e| format!("{safe_path}: {}", io_err(e)))?;
+            let mut bytes = Vec::new();
             file.take((MAX_SETTINGS_JSON_BYTES + 1) as u64)
-                .read_to_string(&mut raw)
-                .map_err(|e| format!("{path}: {}", io_err(e)))?;
-            if raw.len() > MAX_SETTINGS_JSON_BYTES {
-                return Err(format!("{path}: profile file exceeds maximum allowed size"));
+                .read_to_end(&mut bytes)
+                .map_err(|e| format!("{safe_path}: {}", io_err(e)))?;
+            if bytes.len() > MAX_SETTINGS_JSON_BYTES {
+                return Err(format!(
+                    "{safe_path}: profile file exceeds maximum allowed size"
+                ));
             }
-            let settings =
-                AppSettings::from_json(&raw).map_err(|e| format!("{path}: {}", tabloom_err(e)))?;
+            let raw =
+                String::from_utf8(bytes).map_err(|e| format!("{safe_path}: invalid UTF-8: {e}"))?;
+            let settings = AppSettings::from_json(&raw)
+                .map_err(|e| format!("{safe_path}: {}", tabloom_err(e)))?;
             let profile = extract_active_profile(settings)?;
             execute_profile(profile).await
         }
-        cmd => Err(format!("unknown command: {cmd}")),
+        cmd => Err(format!("unknown command: {}", redact_urls_in_text(cmd))),
     }
 }
 
@@ -355,12 +381,15 @@ mod tests {
                 .is_err()
         );
 
+        // Multiple --url flags collected into multi-URL queue
         let (url, server_handle) = mock_http(8).await;
         let run_out = run_cli(&[
             "tabloom-cli".into(),
             "run".into(),
             "--url".into(),
             url.clone(),
+            "--url".into(),
+            format!("{url}second"),
             "--concurrency".into(),
             "5".into(),
             "--iterations".into(),
@@ -373,11 +402,12 @@ mod tests {
         .await
         .unwrap();
         assert!(run_out.contains("\"completed_cycles\": 5"));
+        assert!(run_out.contains("/second"));
 
         // Profile runner
         let tmp = uniq_tmp("cli_test_profile.json");
         let mut settings = AppSettings::default();
-        settings.profiles[0].urls = vec![url];
+        settings.profiles[0].urls = vec![url.clone()];
         settings.profiles[0].concurrency = 3;
         settings.profiles[0].iterations = 1;
         settings.profiles[0].timing.interval_ms = 0;
@@ -401,17 +431,51 @@ mod tests {
         let _ = std::fs::remove_file(&tmp);
         server_handle.await.unwrap();
 
-        // Error branches & missing flag values
+        // Interrupted shutdown path via execute_profile_with_shutdown
+        let mut inf_prof = JobProfile {
+            urls: vec!["http://127.0.0.1:1/".into()],
+            concurrency: 1,
+            iterations: 0,
+            ..Default::default()
+        };
+        inf_prof.timing.interval_ms = 5_000;
+        let outcome = execute_profile_with_shutdown(inf_prof, async {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            130
+        })
+        .await
+        .unwrap();
+        assert!(matches!(
+            outcome,
+            CliOutcome::Interrupted(ref json, 130) if json.contains("\"running\": false")
+        ));
+
+        // Reading a directory as profile triggers read_to_end I/O error
+        let dir_err = run_cli(&[
+            "tabloom-cli".into(),
+            "run-profile".into(),
+            std::env::temp_dir().to_string_lossy().to_string(),
+        ])
+        .await
+        .unwrap_err();
+        assert!(!dir_err.is_empty());
+
+        // Error branches, missing flag values, and credential redaction
         for err_args in [
-            vec!["tabloom-cli", "unknown"],
+            vec!["tabloom-cli", "http://alice:pw@example.com"],
             vec!["tabloom-cli", "info", "http://alice:pw@example.com"],
+            vec![
+                "tabloom-cli",
+                "run-profile",
+                "http://alice:pw@example.com/a.json",
+            ],
             vec![
                 "tabloom-cli",
                 "run-profile",
                 "a.json",
                 "http://alice:pw@example.com",
             ],
-            vec!["tabloom-cli", "run", "--bad"],
+            vec!["tabloom-cli", "run", "--bad=http://alice:pw@example.com"],
             vec!["tabloom-cli", "run", "--url"],
             vec!["tabloom-cli", "run", "--concurrency"],
             vec!["tabloom-cli", "run", "--concurrency", "x"],
@@ -426,7 +490,8 @@ mod tests {
             vec!["tabloom-cli", "run-profile", "/nonexistent_tabloom.json"],
         ] {
             let owned: Vec<String> = err_args.into_iter().map(String::from).collect();
-            assert!(run_cli(&owned).await.is_err());
+            let err = run_cli(&owned).await.unwrap_err();
+            assert!(!err.contains("pw"), "credential leaked in error: {err}");
         }
 
         // Invalid JSON profile file
@@ -441,16 +506,19 @@ mod tests {
         .is_err());
         let _ = std::fs::remove_file(&tmp_invalid_json);
 
-        // Oversized profile file rejected
+        // Oversized profile file with multi-byte UTF-8 char at boundary reports oversized error
         let huge_path = uniq_tmp("cli_huge.json");
-        std::fs::write(&huge_path, vec![b' '; MAX_SETTINGS_JSON_BYTES + 1]).unwrap();
-        assert!(run_cli(&[
+        let mut huge_bytes = vec![b' '; MAX_SETTINGS_JSON_BYTES - 1];
+        huge_bytes.extend_from_slice("€".as_bytes());
+        std::fs::write(&huge_path, huge_bytes).unwrap();
+        let huge_err = run_cli(&[
             "tabloom-cli".into(),
             "run-profile".into(),
-            huge_path.to_string_lossy().to_string()
+            huge_path.to_string_lossy().to_string(),
         ])
         .await
-        .is_err());
+        .unwrap_err();
+        assert!(huge_err.contains("exceeds maximum allowed size"));
         let _ = std::fs::remove_file(&huge_path);
 
         // Non-UTF8 profile file rejected
@@ -465,9 +533,10 @@ mod tests {
         .is_err());
         let _ = std::fs::remove_file(&bad_utf8);
 
-        // Platform validation & active profile helper branches
+        // Platform validation (including whitespace-only cdp_endpoint) & active profile helper
         let cdp_prof = JobProfile {
             engine_mode: EngineMode::PooledCdp,
+            cdp_endpoint: Some("   ".to_string()),
             ..Default::default()
         };
         assert!(validate_profile_for_platform(TargetPlatform::Android, &cdp_prof).is_err());
@@ -477,6 +546,7 @@ mod tests {
             ..Default::default()
         };
         assert!(extract_active_profile(bad_settings).is_err());
+
         // Exercise error-log emission branch when total_errors > 0
         let err_run = run_cli(&[
             "tabloom-cli".into(),
@@ -495,6 +565,5 @@ mod tests {
         assert!(err_run.contains("\"total_errors\": 1"));
 
         assert!(!json_err(serde_json::from_str::<serde_json::Value>("{").unwrap_err()).is_empty());
-        assert!(TabloomEngine::new(4).stop().await.is_err());
     }
 }

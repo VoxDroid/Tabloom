@@ -150,7 +150,7 @@ pub fn capabilities_for(platform: TargetPlatform) -> PlatformCapabilities {
                     .to_string(),
                 "Remote CDP Bridge: control desktop/VPS Chromium pools over ws:// or wss://"
                     .to_string(),
-                "Android-tuned socket & DNS pooling (48 in-flight / 16 idle per host)".to_string(),
+                "Android-tuned socket & DNS pooling (32 in-flight / 32 idle per host)".to_string(),
             ],
         },
     }

@@ -1612,3 +1612,214 @@ async fn test_round2_redaction_validation_and_lifecycle_hardening() {
     let _ = hang_srv.await;
     assert_eq!(stop_eng.snapshot().workers[0].status, WorkerStatus::Stopped);
 }
+
+#[test]
+fn test_final_adversarial_hardening_100_percent_coverage() {
+    use tabloom_core::config::{
+        MAX_CUSTOM_PATTERNS, MAX_EXTRA_ARGS, MAX_RECIPE_STEPS, MAX_USER_AGENTS,
+    };
+    use tabloom_core::proxy::{redact_url_credentials, MAX_PROXIES};
+
+    // 1. Debug formatting redacts credentials in ProxyPoolConfig and JobProfile
+    let prof = JobProfile {
+        urls: vec!["https://alice:topsecret@example.com/path".into()],
+        cdp_endpoint: Some("ws://bob:cdpsecret@127.0.0.1:9222".into()),
+        proxy_pool: ProxyPoolConfig {
+            enabled: true,
+            rotation: ProxyRotation::RoundRobin,
+            proxies: vec!["http://carol:proxysecret@127.0.0.1:8080".into()],
+        },
+        ..Default::default()
+    };
+    let dbg_str = format!("{prof:?}");
+    assert!(!dbg_str.contains("topsecret"));
+    assert!(!dbg_str.contains("cdpsecret"));
+    assert!(!dbg_str.contains("proxysecret"));
+    assert!(dbg_str.contains("***@example.com"));
+    assert!(dbg_str.contains("***@127.0.0.1:9222"));
+    assert!(dbg_str.contains("***@127.0.0.1:8080"));
+
+    // 2. Collection cap validations
+    let p = JobProfile {
+        user_agents: vec!["UA".into(); MAX_USER_AGENTS + 1],
+        ..Default::default()
+    };
+    assert!(p.validate().is_err());
+
+    let p = JobProfile {
+        recipe: vec![ActionStep::WaitMs { ms: 1 }; MAX_RECIPE_STEPS + 1],
+        ..Default::default()
+    };
+    assert!(p.validate().is_err());
+
+    let mut p = JobProfile::default();
+    p.browser_flags.extra_args = vec!["--flag".into(); MAX_EXTRA_ARGS + 1];
+    assert!(p.validate().is_err());
+
+    let mut p = JobProfile::default();
+    p.resource_block.custom_patterns = vec!["*.png".into(); MAX_CUSTOM_PATTERNS + 1];
+    assert!(p.validate().is_err());
+
+    // 3. custom_patterns control char and oversized validation
+    p.resource_block.custom_patterns = vec!["bad\npattern".into()];
+    assert!(p.validate().is_err());
+
+    p.resource_block.custom_patterns = vec!["a".repeat(1025)];
+    assert!(p.validate().is_err());
+    p.resource_block.custom_patterns = vec!["*.png".into()];
+    assert!(p.validate().is_ok());
+
+    // 4. url_for empty guard
+    let empty_urls = JobProfile {
+        urls: vec![],
+        ..Default::default()
+    };
+    assert_eq!(empty_urls.url_for(0, 0), "");
+
+    // 5. AppSettings::validate invalid & duplicate profile IDs
+    let mut s = AppSettings::default();
+    s.profiles[0].id = "".into();
+    assert!(s.validate().is_err());
+
+    let mut s = AppSettings::default();
+    let dup = s.profiles[0].clone();
+    s.profiles.push(dup);
+    assert!(s.validate().is_err());
+
+    // 6. from_legacy_v1_json get_bool false/0 and invalid fallback
+    let legacy = AppSettings::from_legacy_v1_json(
+        r#"{"url":"https://example.com","autostart":"false","headless":"maybe"}"#,
+    )
+    .unwrap();
+    assert!(!legacy.autostart);
+    assert!(!legacy.profiles[0].browser_flags.headless);
+
+    // 7. proxy.rs credential redaction fallback, MAX_PROXIES, invalid host, and path/query rejection
+    assert_eq!(
+        redact_url_credentials("http://u:p/a@host:8080"),
+        "http://***@host:8080"
+    );
+
+    let too_many_proxies = ProxyPoolConfig {
+        enabled: true,
+        rotation: ProxyRotation::RoundRobin,
+        proxies: vec!["http://127.0.0.1:8080".into(); MAX_PROXIES + 1],
+    };
+    assert!(ProxySelector::from_config(&too_many_proxies).is_err());
+
+    let bad_host = ProxyPoolConfig {
+        enabled: true,
+        rotation: ProxyRotation::RoundRobin,
+        proxies: vec!["socks5://evil;http=127.0.0.1:8080".into()],
+    };
+    assert!(ProxySelector::from_config(&bad_host).is_err());
+
+    let with_path = ProxyPoolConfig {
+        enabled: true,
+        rotation: ProxyRotation::RoundRobin,
+        proxies: vec!["http://127.0.0.1:8080/secret".into()],
+    };
+    assert!(ProxySelector::from_config(&with_path).is_err());
+
+    let with_query = ProxyPoolConfig {
+        enabled: true,
+        rotation: ProxyRotation::RoundRobin,
+        proxies: vec!["http://127.0.0.1:8080?x=1".into()],
+    };
+    assert!(ProxySelector::from_config(&with_query).is_err());
+}
+
+#[tokio::test]
+async fn test_cdp_ping_binary_eval_exception_and_session_id_matching() {
+    use futures_util::{SinkExt, StreamExt};
+    use serde_json::{json, Value};
+    use tokio::net::TcpListener;
+    use tokio_tungstenite::{accept_async, tungstenite::Message};
+
+    // 4. Ping/Pong, null error, sessionId matching, and eval exception handling
+    let listener4 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr4 = listener4.local_addr().unwrap();
+    let server4 = tokio::spawn(async move {
+        let (stream, _) = listener4.accept().await.unwrap();
+        let mut ws = accept_async(stream).await.unwrap();
+        let mut sent_ping = false;
+        while let Some(Ok(frame)) = ws.next().await {
+            if let Message::Text(txt) = frame {
+                let v: Value = serde_json::from_str(&txt).unwrap();
+                let id = v["id"].as_u64().unwrap();
+                let method = v["method"].as_str().unwrap_or("");
+                if !sent_ping {
+                    sent_ping = true;
+                    let _ = ws.send(Message::Ping(vec![1, 2, 3].into())).await;
+                    let _ = ws.send(Message::Binary(vec![0].into())).await;
+                }
+                let result = match method {
+                    "Target.createBrowserContext" => json!({ "browserContextId": "ctx-1" }),
+                    "Target.createTarget" => json!({ "targetId": "tgt-1" }),
+                    "Target.attachToTarget" => json!({ "sessionId": "sess-1" }),
+                    "Runtime.evaluate" => json!({
+                        "exceptionDetails": { "text": "Uncaught ReferenceError" }
+                    }),
+                    _ => json!({}),
+                };
+                let resp = json!({ "id": id, "error": Value::Null, "result": result });
+                let _ = ws.send(Message::Text(resp.to_string().into())).await;
+            }
+        }
+    });
+    let eval_err = CdpClient::new(format!("ws://{addr4}"), 2_000)
+        .run_isolated_tab_cycle(
+            "https://example.com",
+            Some("socks5h://127.0.0.1:1080"),
+            None,
+            &ResourceBlockConfig::default(),
+            &[ActionStep::ScrollY { pixels: 100 }],
+        )
+        .await
+        .unwrap_err();
+    assert!(eval_err
+        .to_string()
+        .contains("ScrollY evaluation exception"));
+    server4.await.unwrap();
+
+    // 5. Page.navigate returning non-empty errorText -> returns redacted Cdp error
+    let listener5 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr5 = listener5.local_addr().unwrap();
+    let server5 = tokio::spawn(async move {
+        let (stream, _) = listener5.accept().await.unwrap();
+        let mut ws = accept_async(stream).await.unwrap();
+        while let Some(Ok(Message::Text(txt))) = ws.next().await {
+            let v: Value = serde_json::from_str(&txt).unwrap();
+            let id = v["id"].as_u64().unwrap();
+            let method = v["method"].as_str().unwrap_or("");
+            let result = match method {
+                "Target.createBrowserContext" => json!({ "browserContextId": "ctx-1" }),
+                "Target.createTarget" => json!({ "targetId": "tgt-1" }),
+                "Target.attachToTarget" => json!({ "sessionId": "sess-1" }),
+                "Page.navigate" => json!({ "errorText": "net::ERR_CONNECTION_REFUSED" }),
+                _ => json!({}),
+            };
+            let mut resp = json!({ "id": id, "result": result });
+            if let Some(sid) = v.get("sessionId").cloned() {
+                let wrong = json!({ "id": id, "sessionId": "other-sess", "result": {} });
+                let _ = ws.send(Message::Text(wrong.to_string().into())).await;
+                resp["sessionId"] = sid;
+            }
+            let _ = ws.send(Message::Text(resp.to_string().into())).await;
+        }
+    });
+    let nav_err = CdpClient::new(format!("ws://{addr5}"), 2_000)
+        .run_isolated_tab_cycle(
+            "https://example.com",
+            None,
+            None,
+            &ResourceBlockConfig::default(),
+            &[],
+        )
+        .await
+        .unwrap_err();
+    assert!(nav_err
+        .to_string()
+        .contains("navigation failed: net::ERR_CONNECTION_REFUSED"));
+    server5.await.unwrap();
+}

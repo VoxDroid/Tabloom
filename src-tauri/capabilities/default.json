@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Default Tabloom v2 capabilities for Desktop and Android",
+  "description": "Default least-privilege capability for Tabloom v2",
   "windows": ["main"],
-  "permissions": ["core:default"]
+  "permissions": []
 }

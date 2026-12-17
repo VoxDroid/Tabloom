@@ -35,6 +35,6 @@ pub type Result<T> = std::result::Result<T, TabloomError>;
 
 impl From<serde_json::Error> for TabloomError {
     fn from(err: serde_json::Error) -> Self {
-        Self::Serialization(err.to_string())
+        Self::Serialization(crate::proxy::redact_urls_in_text(&err.to_string()))
     }
 }

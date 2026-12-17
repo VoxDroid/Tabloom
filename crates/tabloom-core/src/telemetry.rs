@@ -24,6 +24,14 @@ pub enum ThrottleDecision {
     ThrottleCpu,
 }
 
+fn sanitize_percent(val: f32) -> f32 {
+    if val.is_finite() {
+        val.clamp(0.0, 100.0)
+    } else {
+        0.0
+    }
+}
+
 /// Evaluate whether the engine should throttle new cycles based on host telemetry.
 pub fn evaluate_guardrails(
     metrics: &SystemMetrics,
@@ -32,10 +40,10 @@ pub fn evaluate_guardrails(
     if !guardrails.auto_throttle {
         return ThrottleDecision::Allow;
     }
-    if metrics.ram_percent >= guardrails.max_ram_percent {
+    if sanitize_percent(metrics.ram_percent) >= guardrails.max_ram_percent {
         return ThrottleDecision::ThrottleRam;
     }
-    if metrics.cpu_percent >= guardrails.max_cpu_percent {
+    if sanitize_percent(metrics.cpu_percent) >= guardrails.max_cpu_percent {
         return ThrottleDecision::ThrottleCpu;
     }
     ThrottleDecision::Allow
@@ -67,7 +75,7 @@ impl TelemetryCollector {
         self.sys.refresh_memory();
         self.disks.refresh(true);
 
-        let cpu_percent = self.sys.global_cpu_usage();
+        let cpu_percent = sanitize_percent(self.sys.global_cpu_usage());
         let ram_total_bytes = self.sys.total_memory();
         let ram_used_bytes = self.sys.used_memory();
         let ram_total_mb = ram_total_bytes / (1024 * 1024);
@@ -112,9 +120,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_compute_percent_zero_and_nonzero() {
+    fn test_compute_percent_and_sanitize() {
         assert_eq!(compute_percent(0, 0), 0.0);
         assert_eq!(compute_percent(10, 0), 0.0);
         assert_eq!(compute_percent(25, 100), 25.0);
+        assert_eq!(sanitize_percent(f32::NAN), 0.0);
+        assert_eq!(sanitize_percent(f32::INFINITY), 0.0);
+        assert_eq!(sanitize_percent(-5.0), 0.0);
+        assert_eq!(sanitize_percent(150.0), 100.0);
+        assert_eq!(sanitize_percent(42.5), 42.5);
     }
 }
