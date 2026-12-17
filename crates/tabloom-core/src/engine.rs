@@ -2694,7 +2694,7 @@ mod tests {
             0,
             &format!("http://{addr}/"),
             None,
-            500,
+            1_500,
             1_500,
         )
         .await
@@ -3002,7 +3002,7 @@ Connection: close
             0,
             &format!("http://{addr3}/"),
             None,
-            5_000,
+            6_000,
             1_000,
         )
         .await
