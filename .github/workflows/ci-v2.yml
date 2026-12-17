@@ -33,6 +33,7 @@ jobs:
               "src-tauri/icons/128x128.png",
               "src-tauri/icons/128x128@2x.png",
               "src-tauri/icons/icon.ico",
+              "src-tauri/icons/icon.icns",
               "src-tauri/icons/android/mipmap-xxxhdpi/ic_launcher.png",
           ]
           required_ui = [
@@ -88,7 +89,7 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Run clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Run 100x concurrency tests and 100% coverage gate
         run: cargo llvm-cov --workspace --summary-only --fail-under-lines 100
 
@@ -156,7 +157,9 @@ jobs:
           sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
       - run: npm ci
       - run: npm run build
+      - name: Check Tauri v2 formatting
+        run: cargo fmt --manifest-path src-tauri/Cargo.toml -- --check
       - name: Run Tauri v2 clippy
-        run: cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+        run: cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets --locked -- -D warnings
       - name: Run Tauri v2 unit tests
-        run: cargo test --manifest-path src-tauri/Cargo.toml
+        run: cargo test --manifest-path src-tauri/Cargo.toml --locked

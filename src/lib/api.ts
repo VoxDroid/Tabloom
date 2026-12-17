@@ -17,6 +17,8 @@ function clonePlain<T>(value: T): T {
   return JSON.parse(JSON.stringify(value)) as T;
 }
 
+const MAX_LOG_SEARCH_BYTES = 1024;
+
 const LEGACY_THEMES: ThemeId[] = [
   "dark_navy",
   "light_blue",
@@ -69,6 +71,16 @@ export function createTauriApi(invoke: InvokeFn): TabloomApi {
   };
 }
 
+function validateV2Settings(obj: unknown): asserts obj is AppSettings {
+  if (typeof obj !== "object" || obj === null || Array.isArray(obj)) {
+    throw new Error("settings JSON must be an object");
+  }
+  const candidate = obj as Record<string, unknown>;
+  if (!Array.isArray(candidate.profiles) || candidate.profiles.length === 0) {
+    throw new Error("at least one profile is required");
+  }
+}
+
 /** Deterministic in-browser preview/test backend when running outside Tauri runtime. */
 export function createMockApi(): TabloomApi {
   let settings = createDefaultSettings();
@@ -114,52 +126,60 @@ export function createMockApi(): TabloomApi {
       return clonePlain(settings);
     },
     async saveSettings(next) {
-      if (!next.profiles || next.profiles.length === 0) {
-        throw new Error("at least one profile is required");
-      }
+      validateV2Settings(next);
       settings = clonePlain(next);
     },
     async exportSettingsJson() {
       return JSON.stringify(settings, null, 2);
     },
     async importSettingsJson(raw, legacyV1) {
-      const obj = JSON.parse(raw) as Record<string, unknown>;
+      const obj = JSON.parse(raw) as unknown;
+      if (typeof obj !== "object" || obj === null || Array.isArray(obj)) {
+        throw new Error("settings JSON must be an object");
+      }
       if (legacyV1) {
+        const rec = obj as Record<string, unknown>;
         const next = createDefaultSettings();
-        const themeIdx = typeof obj.theme === "number" ? obj.theme : 0;
-        const langIdx = typeof obj.language === "number" ? obj.language : 0;
+        const themeIdx = typeof rec.theme === "number" ? rec.theme : 0;
+        const langIdx = typeof rec.language === "number" ? rec.language : 0;
         next.theme = LEGACY_THEMES[themeIdx] ?? "dark_navy";
         next.language = LEGACY_LANGUAGES[langIdx] ?? "en";
         const prof = createDefaultProfile("migrated-v1", "Migrated v1 Deck");
-        if (typeof obj.url === "string" && obj.url.trim().length > 0) {
-          prof.urls = [obj.url.trim()];
+        if (typeof rec.url === "string" && rec.url.trim().length > 0) {
+          prof.urls = [rec.url.trim()];
         }
-        if (typeof obj.instances === "number" && obj.instances >= 1) {
-          prof.concurrency = Math.min(10000, Math.floor(obj.instances));
+        if (typeof rec.instances === "number" && rec.instances >= 1) {
+          prof.concurrency = Math.min(10000, Math.floor(rec.instances));
         }
         next.active_profile_id = prof.id;
         next.profiles = [prof];
         settings = next;
         return clonePlain(settings);
       }
-      const parsed = obj as unknown as AppSettings;
-      if (!Array.isArray(parsed.profiles) || parsed.profiles.length === 0) {
-        throw new Error("at least one profile is required");
-      }
-      settings = clonePlain(parsed);
+      validateV2Settings(obj);
+      settings = clonePlain(obj);
       return clonePlain(settings);
     },
     async startJob(profile) {
+      if (!Number.isInteger(profile.concurrency) || profile.concurrency < 1 || profile.concurrency > 10000) {
+        throw new Error("concurrency must be between 1 and 10000");
+      }
       activeProfile = clonePlain(profile);
       running = true;
       paused = false;
       pushLog("INFO", null, `Launched ${profile.concurrency} workers in ${profile.engine_mode} mode`);
     },
     async pauseJob() {
+      if (!running) {
+        throw new Error("engine is not running");
+      }
       paused = true;
       pushLog("INFO", null, "Engine paused");
     },
     async resumeJob() {
+      if (!running) {
+        throw new Error("engine is not running");
+      }
       paused = false;
       pushLog("INFO", null, "Engine resumed");
     },
@@ -211,6 +231,9 @@ export function createMockApi(): TabloomApi {
       return [metrics, decision];
     },
     async getLogs(level = null, workerId = null, search = null) {
+      if (search !== null && search.length > MAX_LOG_SEARCH_BYTES) {
+        throw new Error(`search query must not exceed ${MAX_LOG_SEARCH_BYTES} bytes`);
+      }
       const q = search ? search.toLowerCase() : null;
       return logs.filter(
         (e) =>

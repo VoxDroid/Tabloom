@@ -78,8 +78,21 @@ describe("Tabloom v2 TypeScript Core & Studio Assets (100% Coverage)", () => {
     await api.exportLogsText();
 
     expect(spy).toHaveBeenCalledTimes(15);
-    expect(spy).toHaveBeenCalledWith("start_job", { profile });
+    expect(spy).toHaveBeenCalledWith("get_platform_capabilities");
+    expect(spy).toHaveBeenCalledWith("get_settings");
+    expect(spy).toHaveBeenCalledWith("save_settings", { settings });
+    expect(spy).toHaveBeenCalledWith("export_settings_json");
     expect(spy).toHaveBeenCalledWith("import_settings_json", { raw: "{}", legacyV1: true });
+    expect(spy).toHaveBeenCalledWith("start_job", { profile });
+    expect(spy).toHaveBeenCalledWith("pause_job");
+    expect(spy).toHaveBeenCalledWith("resume_job");
+    expect(spy).toHaveBeenCalledWith("stop_job");
+    expect(spy).toHaveBeenCalledWith("get_engine_snapshot");
+    expect(spy).toHaveBeenCalledWith("get_telemetry", { guardrails: settings.guardrails });
+    expect(spy).toHaveBeenCalledWith("get_logs", { level: null, workerId: null, search: null });
+    expect(spy).toHaveBeenCalledWith("get_logs", { level: "ERROR", workerId: 1, search: "timeout" });
+    expect(spy).toHaveBeenCalledWith("clear_logs");
+    expect(spy).toHaveBeenCalledWith("export_logs_text");
   });
 
   it("exercises full lifecycle and break edge cases in createMockApi", async () => {
@@ -90,6 +103,7 @@ describe("Tabloom v2 TypeScript Core & Studio Assets (100% Coverage)", () => {
     const s = await api.getSettings();
     s.theme = "soft_pink";
     await api.saveSettings(s);
+    await expect(api.saveSettings([] as unknown as typeof s)).rejects.toThrow("must be an object");
     await expect(api.saveSettings({ ...s, profiles: [] })).rejects.toThrow("at least one profile");
 
     const exported = await api.exportSettingsJson();
@@ -168,6 +182,12 @@ describe("Tabloom v2 TypeScript Core & Studio Assets (100% Coverage)", () => {
       max_cpu_percent: 1,
     });
     expect(idleDec).toBe("allow");
+
+    await expect(api.importSettingsJson("[]", false)).rejects.toThrow("must be an object");
+    await expect(api.pauseJob()).rejects.toThrow("not running");
+    await expect(api.resumeJob()).rejects.toThrow("not running");
+    await expect(api.startJob({ ...prof, concurrency: 0 })).rejects.toThrow("concurrency");
+    await expect(api.getLogs(null, null, "a".repeat(1025))).rejects.toThrow("1024");
 
     // Empty URL fallback branch
     prof.urls = [];

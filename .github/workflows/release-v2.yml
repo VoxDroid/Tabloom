@@ -8,15 +8,42 @@ on:
     inputs:
       tag_name:
         description: 'Release tag (e.g. v2.0.1)'
-        required: false
+        required: true
         default: 'v2.0.1'
 
 permissions:
   contents: read
 
 jobs:
+  verify-version:
+    name: Verify Release Tag Matches Manifests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Validate tag against package.json, tauri.conf.json, and Cargo manifests
+        env:
+          TAG: ${{ github.event_name == 'push' && github.ref_name || inputs.tag_name }}
+        run: |
+          python3 - <<'PY'
+          import json, os, re
+          from pathlib import Path
+
+          tag = os.environ["TAG"]
+          assert tag.startswith("v"), f"Tag must start with v: {tag}"
+          ver = tag[1:]
+          pkg_ver = json.loads(Path("package.json").read_text())["version"]
+          tauri_ver = json.loads(Path("src-tauri/tauri.conf.json").read_text())["version"]
+          assert pkg_ver == ver, f"package.json version {pkg_ver} != {ver}"
+          assert tauri_ver == ver, f"tauri.conf.json version {tauri_ver} != {ver}"
+          for cargo in ("crates/tabloom-core/Cargo.toml", "crates/tabloom-cli/Cargo.toml", "src-tauri/Cargo.toml"):
+              m = re.search(r'^version\s*=\s*"([^"]+)"', Path(cargo).read_text(), re.M)
+              assert m and m.group(1) == ver, f"{cargo} version {m.group(1) if m else None} != {ver}"
+          print(f"Verified all manifests match release tag {tag}")
+          PY
+
   build-desktop:
     name: Desktop Installer (${{ matrix.platform }})
+    needs: [verify-version]
     permissions:
       contents: write
     strategy:
@@ -70,6 +97,7 @@ jobs:
 
   build-android-apk:
     name: Android APK (Tauri v2 Mobile)
+    needs: [verify-version]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -191,11 +219,12 @@ jobs:
         run: |
           set -euo pipefail
           BUILD_TOOLS="$ANDROID_HOME/build-tools/35.0.0"
-          UNSIGNED_APK="$(find src-tauri/gen/android/app/build/outputs/apk -path '*/release/*' -name '*unsigned*.apk' -type f)"
-          if [ -z "$UNSIGNED_APK" ]; then
-            echo "No APK found to sign" >&2
+          mapfile -t APKS < <(find src-tauri/gen/android/app/build/outputs/apk -path '*/release/*' -name '*unsigned*.apk' -type f | sort)
+          if [ "${#APKS[@]}" -ne 1 ]; then
+            echo "ERROR: expected exactly 1 unsigned release APK, found ${#APKS[@]}: ${APKS[*]}" >&2
             exit 1
           fi
+          UNSIGNED_APK="${APKS[0]}"
 
           VERSION="$(node -p "require('./src-tauri/tauri.conf.json').version")"
           OUT_DIR="dist-android"
@@ -245,6 +274,7 @@ jobs:
 
   build-headless-cli:
     name: Headless VPS CLI (${{ matrix.os }})
+    needs: [verify-version]
     strategy:
       fail-fast: false
       matrix:
@@ -264,7 +294,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - name: Build release CLI binary
-        run: cargo build --release -p tabloom-cli
+        run: cargo build --release --locked -p tabloom-cli
       - name: Stage named CLI binary
         shell: bash
         run: |
@@ -302,7 +332,8 @@ jobs:
           rm -f all-assets/SHA256SUMS.txt
           (
             cd all-assets
-            sha256sum * > ../SHA256SUMS.txt
+            shopt -s nullglob
+            LC_ALL=C sha256sum -- * > ../SHA256SUMS.txt
           )
           cat SHA256SUMS.txt
           gh release upload "$TAG" SHA256SUMS.txt --clobber --repo "${{ github.repository }}"
