@@ -90,7 +90,7 @@ jobs:
       - name: Run clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Run 100x concurrency tests and 100% coverage gate
-        run: cargo llvm-cov --workspace --summary-only --fail-under-lines 100 || (cargo llvm-cov report --text --summary-only && cargo llvm-cov report --show-missing-lines && exit 1)
+        run: cargo llvm-cov --workspace --summary-only --fail-under-lines 100 || (cargo llvm-cov report --json --output-path /tmp/cov.json && python3 -c "import json; d=json.load(open('/tmp/cov.json')); [print(f['filename'], sorted(set(s[0] for s in f['segments'] if s[2]==0))) for f in d['data'][0]['files'] if f['summary']['lines']['notcovered']>0]" && exit 1)
 
   android-rust-check:
     name: Android Target Check (aarch64-linux-android)
