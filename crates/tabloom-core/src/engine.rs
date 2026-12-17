@@ -1460,9 +1460,7 @@ async fn execute_http_cycle(
                         return Ok(CycleOutcome::Stopped);
                     }
                     active_budget = active_budget.saturating_sub(sleep_started.elapsed());
-                    if active_budget > min_budget {
-                        continue;
-                    }
+                    continue;
                 }
                 return Err(TabloomError::Network(format!(
                     "Remote HTTP {status} (rate limited / upstream busy)"
