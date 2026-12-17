@@ -90,7 +90,7 @@ jobs:
       - name: Run clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Run 100x concurrency tests and 100% coverage gate
-        run: cargo llvm-cov --workspace --summary-only --fail-under-lines 100
+        run: cargo llvm-cov --workspace --summary-only --fail-under-lines 100 || (cargo llvm-cov report --text --summary-only && cargo llvm-cov report --show-missing-lines && exit 1)
 
   android-rust-check:
     name: Android Target Check (aarch64-linux-android)
