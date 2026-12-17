@@ -19,7 +19,7 @@ pub struct AppState {
     pub telemetry: Arc<Mutex<TelemetryCollector>>,
     pub settings: Mutex<AppSettings>,
     pub settings_path: Mutex<Option<PathBuf>>,
-    pub settings_io: tokio::sync::Mutex<()>,
+    pub settings_io: tauri::async_runtime::Mutex<()>,
 }
 
 impl Default for AppState {
@@ -29,7 +29,7 @@ impl Default for AppState {
             telemetry: Arc::new(Mutex::new(TelemetryCollector::new())),
             settings: Mutex::new(AppSettings::default()),
             settings_path: Mutex::new(None),
-            settings_io: tokio::sync::Mutex::new(()),
+            settings_io: tauri::async_runtime::Mutex::new(()),
         }
     }
 }
