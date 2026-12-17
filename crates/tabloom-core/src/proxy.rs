@@ -141,7 +141,7 @@ impl ProxySelector {
                     "proxy port must not be 0".to_string(),
                 ));
             }
-            validated.push(parsed.to_string());
+            validated.push(normalized);
         }
         if validated.is_empty() {
             return Err(TabloomError::InvalidConfig(
