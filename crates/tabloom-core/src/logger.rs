@@ -68,19 +68,20 @@ impl LogBuffer {
         worker_id: Option<usize>,
         message: impl Into<String>,
     ) -> LogEntry {
-        let mut guard = lock_unpoisoned(&self.inner);
-        let id = guard.next_id;
-        guard.next_id += 1;
         let timestamp_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
+        let redacted = crate::proxy::redact_urls_in_text(&message.into());
+        let mut guard = lock_unpoisoned(&self.inner);
+        let id = guard.next_id;
+        guard.next_id += 1;
         let entry = LogEntry {
             id,
             timestamp_ms,
             level,
             worker_id,
-            message: crate::proxy::redact_urls_in_text(&message.into()),
+            message: redacted,
         };
         if guard.entries.len() == guard.capacity {
             guard.entries.pop_front();
@@ -95,8 +96,8 @@ impl LogBuffer {
         worker_filter: Option<usize>,
         search: Option<&str>,
     ) -> Vec<LogEntry> {
+        let needle = search.map(str::to_lowercase);
         let guard = lock_unpoisoned(&self.inner);
-        let needle = search.map(|s| s.to_lowercase());
         guard
             .entries
             .iter()

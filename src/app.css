@@ -43,6 +43,7 @@
 :root,
 [data-theme="dark_navy"] {
   /* Sumi Ink & Celadon (Default Dark) */
+  color-scheme: dark;
   --bg: #121413;
   --surface: #1a1d1b;
   --elevated: #232724;
@@ -61,6 +62,7 @@
 
 [data-theme="light_blue"] {
   /* Washi & Botanical Spruce (Default Light) */
+  color-scheme: light;
   --bg: #f6f4ef;
   --surface: #ece9e1;
   --elevated: #fdfcf9;
@@ -78,6 +80,7 @@
 
 [data-theme="dark_green"] {
   /* Nordic Slate & Ochre Sand */
+  color-scheme: dark;
   --bg: #14171c;
   --surface: #1c2028;
   --elevated: #252a34;
@@ -95,6 +98,7 @@
 
 [data-theme="light_green"] {
   /* Hinoki Paper & Moss */
+  color-scheme: light;
   --bg: #f4f2eb;
   --surface: #eae6dc;
   --elevated: #fcfbf7;
@@ -112,6 +116,7 @@
 
 [data-theme="soft_pink"] {
   /* Terracotta Linen */
+  color-scheme: light;
   --bg: #f7f3f0;
   --surface: #eee7e2;
   --elevated: #fdfbf9;
@@ -129,6 +134,7 @@
 
 [data-theme="soft_lavender"] {
   /* Indigo Paper */
+  color-scheme: light;
   --bg: #f4f5f8;
   --surface: #e9ebf1;
   --elevated: #fbfcfe;
@@ -159,7 +165,7 @@ body,
   background: var(--bg);
   color: var(--text);
   font-family: "JetBrainsMono Nerd Font", "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo,
-    Consolas, monospace;
+    Consolas, "Noto Sans CJK JP", "Noto Sans CJK KR", "Noto Sans CJK SC", "Hiragino Sans", "Malgun Gothic", "Microsoft YaHei", monospace;
   font-size: var(--studio-font-size, 13px);
   line-height: 1.55;
   font-variant-numeric: tabular-nums;
@@ -445,7 +451,7 @@ textarea {
   padding: 4px 10px;
   min-height: 28px;
   border-radius: 5px;
-  border: 1px solid var(--line);
+  border: 1px solid var(--control-border);
   background: var(--surface);
   color: var(--secondary);
   font-size: 0.84em;
@@ -666,7 +672,7 @@ textarea {
   height: 8px;
   border-radius: 4px;
   background: var(--surface);
-  border: 1px solid var(--line);
+  border: 1px solid var(--control-border);
   overflow: hidden;
 }
 
@@ -726,7 +732,7 @@ textarea {
   gap: 6px;
   padding: 11px 12px;
   border-radius: 6px;
-  border: 1px solid var(--line);
+  border: 1px solid var(--control-border);
   background: var(--surface);
   color: var(--text);
   text-align: left;
@@ -818,6 +824,7 @@ textarea {
   .nav-btn.active {
     border-left: 1px solid var(--line);
     border-top: 2px solid var(--accent);
+    box-shadow: inset 0 2px 0 var(--accent);
     padding-left: 8px;
   }
 
@@ -861,5 +868,67 @@ textarea {
     transition-duration: 0.01ms !important;
     animation-duration: 0.01ms !important;
     scroll-behavior: auto !important;
+  }
+}
+
+.cel-input::placeholder,
+.cel-textarea::placeholder {
+  color: var(--muted);
+  opacity: 1;
+}
+
+.cel-select option {
+  background: var(--elevated);
+  color: var(--text);
+}
+
+.panel-heading {
+  margin: 0;
+  font-size: inherit;
+  font-weight: inherit;
+  line-height: inherit;
+}
+
+.status-region {
+  display: contents;
+}
+
+.status-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.78em;
+  font-weight: 600;
+  color: var(--secondary);
+  margin-left: 4px;
+}
+
+.worker-status {
+  font-size: 0.78em;
+  color: var(--muted);
+  text-transform: uppercase;
+  margin-left: auto;
+}
+
+.worker-head {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+/* === High-Contrast / Forced Colors Accessibility === */
+@media (forced-colors: active) {
+  .cel-btn,
+  .chip,
+  .theme-card,
+  .nav-btn.active,
+  .meter-track,
+  .worker-cell {
+    border-color: ButtonText;
+    forced-color-adjust: auto;
+  }
+
+  .meter-fill {
+    background: Highlight;
   }
 }

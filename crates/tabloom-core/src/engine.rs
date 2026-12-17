@@ -361,7 +361,38 @@ pub struct TabloomEngine {
     active_run: Mutex<Option<Arc<ActiveRun>>>,
     dns_resolver: Arc<CachedDnsResolver>,
     cached_http_pool: Mutex<Option<(HttpPoolKey, Arc<HttpClientPool>)>>,
-    in_flight_gate: Arc<Semaphore>,
+}
+
+struct StopCleanupGuard<'a> {
+    engine: &'a TabloomEngine,
+    run: Arc<ActiveRun>,
+    completed: bool,
+}
+
+impl Drop for StopCleanupGuard<'_> {
+    fn drop(&mut self) {
+        if !self.completed {
+            let handles = std::mem::take(&mut *lock_unpoisoned(&self.run.handles));
+            *lock_unpoisoned(&self.engine.cached_http_pool) = None;
+            for h in handles {
+                h.abort();
+            }
+            self.engine.finalize_stopped_run(&self.run);
+        }
+    }
+}
+
+impl Drop for TabloomEngine {
+    fn drop(&mut self) {
+        if let Some(run) = lock_unpoisoned(&self.active_run).take() {
+            run.stopping.store(true, Ordering::Release);
+            let _ = run.control_tx.send(ControlSignal::Stop);
+            let handles = std::mem::take(&mut *lock_unpoisoned(&run.handles));
+            for h in handles {
+                h.abort();
+            }
+        }
+    }
 }
 
 impl TabloomEngine {
@@ -376,7 +407,6 @@ impl TabloomEngine {
                 DNS_CACHE_TTL_SECS,
             ))),
             cached_http_pool: Mutex::new(None),
-            in_flight_gate: Arc::new(Semaphore::new(MAX_IN_FLIGHT_SOCKETS)),
         }
     }
 
@@ -427,13 +457,16 @@ impl TabloomEngine {
             ));
         }
 
-        let mut run_guard = lock_unpoisoned(&self.active_run);
-        if run_guard
-            .as_ref()
-            .is_some_and(|r| r.is_active() || r.stopping.load(Ordering::Acquire))
-        {
-            return Err(TabloomError::AlreadyRunning);
+        fn ensure_not_running(slot: &Option<Arc<ActiveRun>>) -> Result<()> {
+            if slot
+                .as_ref()
+                .is_some_and(|r| r.is_active() || r.stopping.load(Ordering::Acquire))
+            {
+                return Err(TabloomError::AlreadyRunning);
+            }
+            Ok(())
         }
+        ensure_not_running(&lock_unpoisoned(&self.active_run))?;
 
         let http_pool = if profile.engine_mode == EngineMode::HttpTurbo {
             let active_proxies = proxy_selector
@@ -445,6 +478,9 @@ impl TabloomEngine {
         } else {
             Arc::new(HttpClientPool::empty())
         };
+
+        let mut run_guard = lock_unpoisoned(&self.active_run);
+        ensure_not_running(&run_guard)?;
 
         *lock_unpoisoned(&self.engine_mode) = profile.engine_mode;
         *lock_unpoisoned(&self.paused) = false;
@@ -478,7 +514,7 @@ impl TabloomEngine {
             ),
         );
 
-        let in_flight_gate = Arc::clone(&self.in_flight_gate);
+        let in_flight_gate = Arc::new(Semaphore::new(MAX_IN_FLIGHT_SOCKETS));
 
         let remaining_workers = Arc::new(AtomicUsize::new(shared_profile.concurrency));
         let done_notify = Arc::new(Notify::new());
@@ -533,6 +569,7 @@ impl TabloomEngine {
         if !run.is_active() {
             let workers_ref = Arc::clone(&run.workers_ref);
             *guard = None;
+            *lock_unpoisoned(&self.paused) = false;
             drop(guard);
             self.sync_workers_snapshot(&workers_ref);
             return Err(TabloomError::NotRunning);
@@ -559,6 +596,7 @@ impl TabloomEngine {
         if !run.is_active() {
             let workers_ref = Arc::clone(&run.workers_ref);
             *guard = None;
+            *lock_unpoisoned(&self.paused) = false;
             drop(guard);
             self.sync_workers_snapshot(&workers_ref);
             return Err(TabloomError::NotRunning);
@@ -583,6 +621,24 @@ impl TabloomEngine {
         Box::pin(self.stop_inner())
     }
 
+    fn finalize_stopped_run(&self, run: &Arc<ActiveRun>) {
+        {
+            let mut wguard = lock_unpoisoned(&run.workers_ref);
+            for w in wguard.iter_mut() {
+                if matches!(
+                    w.status,
+                    WorkerStatus::Running | WorkerStatus::Paused | WorkerStatus::Error
+                ) {
+                    w.status = WorkerStatus::Stopped;
+                }
+            }
+        }
+        self.sync_workers_snapshot(&run.workers_ref);
+        *lock_unpoisoned(&self.paused) = false;
+        let mut guard = lock_unpoisoned(&self.active_run);
+        let _ = guard.take_if(|cur| Arc::ptr_eq(cur, run));
+    }
+
     async fn stop_inner(&self) -> Result<()> {
         let run = {
             let mut guard = lock_unpoisoned(&self.active_run);
@@ -595,6 +651,7 @@ impl TabloomEngine {
             if !run.is_active() {
                 let workers_ref = Arc::clone(&run.workers_ref);
                 *guard = None;
+                *lock_unpoisoned(&self.paused) = false;
                 drop(guard);
                 self.sync_workers_snapshot(&workers_ref);
                 return Err(TabloomError::NotRunning);
@@ -603,6 +660,12 @@ impl TabloomEngine {
             let _ = run.control_tx.send(ControlSignal::Stop);
             *lock_unpoisoned(&self.paused) = false;
             run
+        };
+
+        let mut cleanup_guard = StopCleanupGuard {
+            engine: self,
+            run: Arc::clone(&run),
+            completed: false,
         };
 
         // Give already-in-flight requests a brief graceful window to finish cleanly so we
@@ -636,22 +699,8 @@ impl TabloomEngine {
                 let _ = h.await;
             }
         }
-        {
-            let mut wguard = lock_unpoisoned(&run.workers_ref);
-            for w in wguard.iter_mut() {
-                if matches!(
-                    w.status,
-                    WorkerStatus::Running | WorkerStatus::Paused | WorkerStatus::Error
-                ) {
-                    w.status = WorkerStatus::Stopped;
-                }
-            }
-        }
-        self.sync_workers_snapshot(&run.workers_ref);
-        {
-            let mut guard = lock_unpoisoned(&self.active_run);
-            let _ = guard.take_if(|cur| Arc::ptr_eq(cur, &run));
-        }
+        self.finalize_stopped_run(&run);
+        cleanup_guard.completed = true;
         self.logs
             .push(LogLevel::Warn, None, "Emergency stop executed");
         Ok(())
@@ -685,9 +734,12 @@ impl TabloomEngine {
         for h in handles {
             let _ = h.await;
         }
-        self.sync_workers_snapshot(&run.workers_ref);
         let mut guard = lock_unpoisoned(&self.active_run);
-        if guard.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &run)) {
+        if guard
+            .as_ref()
+            .is_some_and(|cur| Arc::ptr_eq(cur, &run) && !run.stopping.load(Ordering::Acquire))
+        {
+            self.sync_workers_snapshot(&run.workers_ref);
             *guard = None;
             *lock_unpoisoned(&self.paused) = false;
         }
@@ -702,7 +754,7 @@ impl TabloomEngine {
         let (running, paused, engine_mode, workers) = {
             let active_guard = lock_unpoisoned(&self.active_run);
             let running = active_guard.as_ref().is_some_and(|r| r.is_active());
-            let paused = *lock_unpoisoned(&self.paused);
+            let paused = running && *lock_unpoisoned(&self.paused);
             let engine_mode = *lock_unpoisoned(&self.engine_mode);
             let workers = match active_guard.as_ref() {
                 Some(r) => lock_unpoisoned(&r.workers_ref).clone(),
@@ -929,8 +981,6 @@ fn build_http_client(
         .pool_idle_timeout(Duration::from_secs(15))
         .tcp_keepalive(Duration::from_secs(10))
         .tcp_nodelay(true)
-        .no_gzip()
-        .no_brotli()
         .default_headers(default_headers())
         .user_agent(DEFAULT_USER_AGENT);
     if http1_only {
@@ -945,6 +995,8 @@ fn build_http_client(
     if let Some(p) = proxy_url {
         let proxy_obj = reqwest::Proxy::all(p).map_err(|e| invalid_proxy_error(p, &e))?;
         builder = builder.proxy(proxy_obj);
+    } else {
+        builder = builder.no_proxy();
     }
     Ok(builder.build()?)
 }
@@ -989,6 +1041,9 @@ async fn wait_or_stop(
     workers_ref: &Arc<Mutex<Vec<WorkerSnapshot>>>,
     worker_id: usize,
 ) -> bool {
+    if !check_control_signal(rx, workers_ref, worker_id).await {
+        return false;
+    }
     let deadline = TokioInstant::now() + Duration::from_millis(delay_ms);
     loop {
         match timeout_at(deadline, rx.changed()).await {
@@ -1094,7 +1149,9 @@ fn retry_sleep_dur(
     if attempt >= HTTP_MAX_RETRIES || active_budget <= min_budget {
         return None;
     }
-    let max_sleep = active_budget.saturating_sub(min_budget);
+    let max_sleep = active_budget
+        .saturating_sub(min_budget)
+        .min(Duration::from_millis(MAX_RETRY_AFTER_MS));
     let backoff = retry_after_ms.unwrap_or_else(|| retry_backoff_ms(attempt, worker_id, cycle));
     retry_after_ms
         .is_none_or(|ra| Duration::from_millis(ra) <= max_sleep)
@@ -1103,6 +1160,9 @@ fn retry_sleep_dur(
 
 fn is_permanent_error_text(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
+    if lower.contains("try again") || lower.contains("temporary failure") {
+        return false;
+    }
     lower.contains("invalid peer certificate")
         || lower.contains("unknownissuer")
         || lower.contains("certificateexpired")
@@ -1222,20 +1282,21 @@ async fn acquire_warmup_or_stop<'a>(
     lock: &'a AsyncMutex<()>,
     warmed: &AtomicBool,
     rx: &mut watch::Receiver<ControlSignal>,
-) -> Option<Option<tokio::sync::MutexGuard<'a, ()>>> {
+    deadline: TokioInstant,
+) -> Result<Option<Option<tokio::sync::MutexGuard<'a, ()>>>> {
     if warmed.load(Ordering::Acquire) {
-        return Some(None);
+        return Ok(Some(None));
     }
-    let mut lock_fut = Box::pin(lock.lock());
+    let mut lock_fut = Box::pin(timeout_at(deadline, lock.lock()));
     loop {
         if *rx.borrow_and_update() == ControlSignal::Stop {
-            return None;
+            return Ok(None);
         }
         let step = {
             let mut changed_fut = Box::pin(rx.changed());
             std::future::poll_fn(|cx| {
-                if let Poll::Ready(guard) = lock_fut.as_mut().poll(cx) {
-                    return Poll::Ready(Ok(guard));
+                if let Poll::Ready(res) = lock_fut.as_mut().poll(cx) {
+                    return Poll::Ready(Ok(res));
                 }
                 if let Poll::Ready(res) = changed_fut.as_mut().poll(cx) {
                     return Poll::Ready(Err(res));
@@ -1245,14 +1306,15 @@ async fn acquire_warmup_or_stop<'a>(
             .await
         };
         match step {
-            Ok(guard) => {
+            Ok(Ok(guard)) => {
                 if warmed.load(Ordering::Acquire) {
-                    return Some(None);
+                    return Ok(Some(None));
                 }
-                return Some(Some(guard));
+                return Ok(Some(Some(guard)));
             }
+            Ok(Err(_)) => return Err(TabloomError::Network("cycle deadline exceeded".to_string())),
             Err(Ok(())) => continue,
-            Err(Err(_)) => return None,
+            Err(Err(_)) => return Ok(None),
         }
     }
 }
@@ -1308,7 +1370,7 @@ fn parse_retry_after_ms(headers: &HeaderMap) -> Option<u64> {
         .ok()?
         .trim();
     let secs = raw.parse::<u64>().ok()?;
-    Some(secs.saturating_mul(1_000).min(MAX_RETRY_AFTER_MS))
+    Some(secs.saturating_mul(1_000))
 }
 
 async fn sleep_backoff_or_stop(
@@ -1342,7 +1404,7 @@ async fn execute_http_cycle(
     permit_timeout_ms: u64,
 ) -> Result<CycleOutcome> {
     let mut active_budget = Duration::from_millis(timeout_ms.max(1));
-    let permit_wait = Duration::from_millis(permit_timeout_ms.max(1));
+    let mut permit_budget = Duration::from_millis(permit_timeout_ms.max(1));
     let mut attempt: u32 = 0;
 
     loop {
@@ -1358,13 +1420,23 @@ async fn execute_http_cycle(
             None
         };
 
+        let permit_wait_started = Instant::now();
+        let permit_deadline = TokioInstant::now() + permit_budget;
+        let Some(_permit) = acquire_permit_or_stop(gate, rx, permit_deadline).await? else {
+            return Ok(CycleOutcome::Stopped);
+        };
+        permit_budget = permit_budget.saturating_sub(permit_wait_started.elapsed());
+
+        let warmup_started = Instant::now();
         let mut warmup_guard = if let Some(shard_idx) = primary_shard {
+            let warmup_deadline = TokioInstant::now() + active_budget;
             let Some(guard) = acquire_warmup_or_stop(
                 &pair.shard_warmup_locks[shard_idx],
                 &pair.shard_warmed[shard_idx],
                 rx,
+                warmup_deadline,
             )
-            .await
+            .await?
             else {
                 return Ok(CycleOutcome::Stopped);
             };
@@ -1372,11 +1444,7 @@ async fn execute_http_cycle(
         } else {
             None
         };
-
-        let permit_deadline = TokioInstant::now() + permit_wait;
-        let Some(_permit) = acquire_permit_or_stop(gate, rx, permit_deadline).await? else {
-            return Ok(CycleOutcome::Stopped);
-        };
+        active_budget = active_budget.saturating_sub(warmup_started.elapsed());
 
         let req_started = Instant::now();
         let (attempt_res, stopped_during_send): (
@@ -1387,7 +1455,7 @@ async fn execute_http_cycle(
                 Some(shard_idx) => &pair.primaries[shard_idx],
                 None => &pair.fallback_http1,
             };
-            let req_timeout = attempt_timeout(active_budget, attempt);
+            let req_timeout = attempt_timeout(active_budget.max(Duration::from_millis(1)), attempt);
             let mut req = client.get(url).timeout(req_timeout);
             if let Some(ua) = user_agent {
                 req = req.header(reqwest::header::USER_AGENT, ua);
@@ -1406,8 +1474,9 @@ async fn execute_http_cycle(
                 }
                 SendWithGrace::Response(Ok(mut resp), stopped) => {
                     if let Some(shard_idx) = primary_shard {
-                        if warmup_guard.take().is_some() {
+                        if let Some(guard) = warmup_guard.take() {
                             pair.shard_warmed[shard_idx].store(true, Ordering::Release);
+                            drop(guard);
                         }
                     }
                     let status = resp.status().as_u16();
@@ -2162,7 +2231,7 @@ mod tests {
         .await
         .unwrap();
         assert!(matches!(res, CycleOutcome::Completed(Some(200), ms) if ms >= 0.0));
-        assert_eq!(res, res);
+        let _ = res;
         assert_ne!(res, CycleOutcome::Stopped);
         assert!(format!("{res:?}").contains("200"));
         assert!(format!("{:?}", CycleOutcome::Stopped).contains("Stopped"));
@@ -2575,14 +2644,26 @@ mod tests {
         )
         .await;
 
-        // 5. Direct coverage for acquire_warmup_or_stop (cold -> warmed, stop while waiting, dropped sender)
+        // 5. Direct coverage for acquire_warmup_or_stop (cold -> warmed, stop, dropped sender, timeout)
         let w_lock = Arc::new(AsyncMutex::new(()));
         let w_flag = Arc::new(AtomicBool::new(false));
         let (_tx_w1, mut rx_w1) = watch::channel(ControlSignal::Run);
-        let held_w = acquire_warmup_or_stop(&w_lock, &w_flag, &mut rx_w1)
+        let far = TokioInstant::now() + Duration::from_secs(5);
+        let held_w = acquire_warmup_or_stop(&w_lock, &w_flag, &mut rx_w1, far)
             .await
             .unwrap()
+            .unwrap()
             .unwrap();
+        // Timeout while waiting on warmup lock
+        let (_tx_wt, mut rx_wt) = watch::channel(ControlSignal::Run);
+        assert!(acquire_warmup_or_stop(
+            &w_lock,
+            &w_flag,
+            &mut rx_wt,
+            TokioInstant::now() + Duration::from_millis(10),
+        )
+        .await
+        .is_err());
         // Second caller waits while Pause arrives, then Stop exits cleanly
         let (tx_w2, mut rx_w2) = watch::channel(ControlSignal::Run);
         let w_lock2 = Arc::clone(&w_lock);
@@ -2593,8 +2674,9 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
             let _ = tx_w2.send(ControlSignal::Stop);
         });
-        assert!(acquire_warmup_or_stop(&w_lock2, &w_flag2, &mut rx_w2)
+        assert!(acquire_warmup_or_stop(&w_lock2, &w_flag2, &mut rx_w2, far)
             .await
+            .unwrap()
             .is_none());
         stop_waiter.await.unwrap();
         // Third caller exits cleanly when sender is dropped while waiting
@@ -2603,24 +2685,26 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
             drop(tx_w3);
         });
-        assert!(acquire_warmup_or_stop(&w_lock, &w_flag, &mut rx_w3)
+        assert!(acquire_warmup_or_stop(&w_lock, &w_flag, &mut rx_w3, far)
             .await
+            .unwrap()
             .is_none());
         drop_waiter.await.unwrap();
-        // Fourth caller wakes up after first marks warmed = true and returns Some(None)
+        // Fourth caller wakes up after first marks warmed = true and returns Ok(Some(None))
         let (_tx_w4, mut rx_w4) = watch::channel(ControlSignal::Run);
         let (wait_res, ()) = tokio::join!(
-            acquire_warmup_or_stop(&w_lock, &w_flag, &mut rx_w4),
+            acquire_warmup_or_stop(&w_lock, &w_flag, &mut rx_w4, far),
             async {
                 tokio::time::sleep(Duration::from_millis(15)).await;
                 w_flag.store(true, Ordering::Release);
                 drop(held_w);
             }
         );
-        assert!(wait_res.unwrap().is_none());
+        assert!(wait_res.unwrap().unwrap().is_none());
         // Fast-path when already warmed
-        assert!(acquire_warmup_or_stop(&w_lock, &w_flag, &mut rx_w4)
+        assert!(acquire_warmup_or_stop(&w_lock, &w_flag, &mut rx_w4, far)
             .await
+            .unwrap()
             .unwrap()
             .is_none());
 
@@ -2906,7 +2990,7 @@ mod tests {
             reqwest::header::RETRY_AFTER,
             HeaderValue::from_static("999"),
         );
-        assert_eq!(parse_retry_after_ms(&hdrs), Some(MAX_RETRY_AFTER_MS));
+        assert_eq!(parse_retry_after_ms(&hdrs), Some(999_000));
         hdrs.insert(
             reqwest::header::RETRY_AFTER,
             HeaderValue::from_static("bad"),
@@ -3077,5 +3161,100 @@ Connection: close
         .unwrap_err();
         assert!(ra_err.to_string().contains("Remote HTTP 429"));
         srv4.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn test_stop_cancellation_safety_drop_and_retry_helpers() {
+        // Temporary DNS failure is retryable; permanent DNS failure is not
+        assert!(!is_permanent_error_text(
+            "failed to lookup address information: Temporary failure in name resolution"
+        ));
+        assert!(!is_permanent_error_text("dns error: Try again"));
+        assert!(is_permanent_error_text(
+            "failed to lookup address information: Name or service not known"
+        ));
+
+        // parse_retry_after_ms returns unclamped seconds; retry_sleep_dur rejects > MAX_RETRY_AFTER_MS
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert(
+            reqwest::header::RETRY_AFTER,
+            HeaderValue::from_static("120"),
+        );
+        assert_eq!(parse_retry_after_ms(&hdrs), Some(120_000));
+        assert_eq!(
+            retry_sleep_dur(
+                Some(120_000),
+                0,
+                0,
+                0,
+                Duration::from_secs(180),
+                Duration::from_millis(500)
+            ),
+            None
+        );
+
+        // wait_or_stop respects already-seen Pause/Stop before sleeping
+        let workers = Arc::new(Mutex::new(vec![WorkerSnapshot {
+            worker_id: 0,
+            status: WorkerStatus::Running,
+            url: "https://example.com".into(),
+            cycle: 0,
+            target_iterations: 0,
+            last_status_code: None,
+            avg_latency_ms: 0.0,
+            errors: 0,
+            proxy_used: None,
+        }]));
+        let (_tx_s, mut rx_s) = watch::channel(ControlSignal::Stop);
+        let _ = *rx_s.borrow_and_update();
+        assert!(!wait_or_stop(&mut rx_s, 1_000, &workers, 0).await);
+
+        // Sending ControlSignal::Run while already in Run during wait_or_stop continues waiting
+        let (tx_r, mut rx_r) = watch::channel(ControlSignal::Run);
+        let run_sender = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            let _ = tx_r.send(ControlSignal::Run);
+            tx_r
+        });
+        assert!(wait_or_stop(&mut rx_r, 35, &workers, 0).await);
+        let _keep_tx = run_sender.await.unwrap();
+
+        // Cancelling stop() mid-drain must NOT wedge TabloomEngine
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accepted = Arc::new(tokio::sync::Notify::new());
+        let accepted_bg = Arc::clone(&accepted);
+        let release = Arc::new(tokio::sync::Notify::new());
+        let release_bg = Arc::clone(&release);
+        let server = tokio::spawn(async move {
+            let (_sock, _) = listener.accept().await.unwrap();
+            accepted_bg.notify_one();
+            release_bg.notified().await;
+        });
+        let engine = TabloomEngine::new(16);
+        let mut prof = JobProfile {
+            urls: vec![format!("http://{addr}/slow")],
+            concurrency: 1,
+            iterations: 0,
+            ..Default::default()
+        };
+        prof.timing.timeout_ms = 5_000;
+        prof.timing.interval_ms = 0;
+        engine.start(prof.clone()).unwrap();
+        accepted.notified().await;
+        // Cancel stop() immediately before GRACEFUL_STOP_MS elapses so StopCleanupGuard::drop runs
+        assert!(
+            tokio::time::timeout(Duration::from_millis(5), engine.stop())
+                .await
+                .is_err()
+        );
+        assert!(!engine.is_running());
+        // Engine must be immediately restartable (not wedged)
+        engine.start(prof).unwrap();
+        assert!(engine.is_running());
+        // Dropping running TabloomEngine aborts tasks cleanly
+        drop(engine);
+        release.notify_one();
+        server.await.unwrap();
     }
 }

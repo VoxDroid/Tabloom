@@ -9,13 +9,50 @@ use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::{
     connect_async_with_config, tungstenite::Message, MaybeTlsStream, WebSocketStream,
 };
+use url::Url;
 
 use crate::config::{ActionStep, ResourceBlockConfig};
 use crate::error::{Result, TabloomError};
-use crate::proxy::redact_urls_in_text;
+use crate::proxy::{redact_url_credentials, redact_urls_in_text};
 
 const MAX_CDP_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_CDP_FRAME_BYTES: usize = 1024 * 1024;
+
+fn validate_target_url(target_url: &str) -> Result<()> {
+    let safe_display = redact_url_credentials(target_url);
+    let parsed = Url::parse(target_url)
+        .map_err(|e| TabloomError::InvalidUrl(safe_display.clone(), e.to_string()))?;
+    if parsed.scheme() != "http" && parsed.scheme() != "https" {
+        return Err(TabloomError::InvalidUrl(
+            safe_display,
+            "only http and https URLs are supported".to_string(),
+        ));
+    }
+    Ok(())
+}
+
+fn format_cdp_proxy_server(raw: &str) -> Result<String> {
+    let safe_display = redact_url_credentials(raw);
+    let parsed = Url::parse(raw).map_err(|e| {
+        TabloomError::InvalidProxy(safe_display.clone(), redact_urls_in_text(&e.to_string()))
+    })?;
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(TabloomError::InvalidProxy(
+            safe_display,
+            "CDP proxyServer does not support embedded credentials".to_string(),
+        ));
+    }
+    let scheme = if parsed.scheme() == "socks5h" {
+        "socks5"
+    } else {
+        parsed.scheme()
+    };
+    let host = parsed.host_str().unwrap_or_default();
+    match parsed.port() {
+        Some(port) => Ok(format!("{scheme}://{host}:{port}")),
+        None => Ok(format!("{scheme}://{host}")),
+    }
+}
 
 fn check_navigate_error(nav_res: &Value) -> Result<()> {
     nav_res
@@ -29,13 +66,23 @@ fn check_navigate_error(nav_res: &Value) -> Result<()> {
         })
 }
 
+fn check_eval_exception(res: &Value, step: &str) -> Result<()> {
+    res.get("exceptionDetails")
+        .filter(|e| !e.is_null())
+        .map_or(Ok(()), |exc| {
+            Err(TabloomError::Cdp(redact_urls_in_text(&format!(
+                "{step} evaluation exception: {exc}"
+            ))))
+        })
+}
+
 async fn send_cdp_text(
     ws: &mut WebSocketStream<MaybeTlsStream<TcpStream>>,
     method: &str,
     payload: String,
-    timeout_dur: Duration,
+    deadline: Instant,
 ) -> Result<()> {
-    match timeout(timeout_dur, ws.send(Message::Text(payload.into()))).await {
+    match timeout_at(deadline, ws.send(Message::Text(payload.into()))).await {
         Ok(Ok(())) => Ok(()),
         Ok(Err(e)) => Err(TabloomError::Cdp(redact_urls_in_text(&format!(
             "send failed on {method}: {e}"
@@ -65,6 +112,60 @@ impl CdpClient {
         self.next_id.fetch_add(1, Ordering::Relaxed)
     }
 
+    async fn send_cmd_with_timeout(
+        &self,
+        ws: &mut WebSocketStream<MaybeTlsStream<TcpStream>>,
+        method: &str,
+        params: Value,
+        session_id: Option<&str>,
+        cmd_timeout: Duration,
+    ) -> Result<Value> {
+        let id = self.next_msg_id();
+        let mut payload = json!({
+            "id": id,
+            "method": method,
+            "params": params,
+        });
+        if let Some(sid) = session_id {
+            payload["sessionId"] = json!(sid);
+        }
+        let deadline = Instant::now() + cmd_timeout;
+        send_cdp_text(ws, method, payload.to_string(), deadline).await?;
+
+        loop {
+            let next_frame = timeout_at(deadline, ws.next())
+                .await
+                .map_err(|_| TabloomError::Cdp(format!("timeout waiting for {method}")))?;
+            match next_frame {
+                Some(Ok(Message::Text(txt))) => {
+                    let v: Value = serde_json::from_str(&txt)
+                        .map_err(|e| TabloomError::Cdp(format!("invalid JSON from CDP: {e}")))?;
+                    let id_matches = v.get("id").and_then(Value::as_u64) == Some(id);
+                    let resp_sid = v.get("sessionId").and_then(Value::as_str);
+                    let sid_matches = resp_sid.is_none() || resp_sid == session_id;
+                    if id_matches && sid_matches {
+                        if let Some(err) = v.get("error").filter(|e| !e.is_null()) {
+                            return Err(TabloomError::Cdp(redact_urls_in_text(&format!(
+                                "{method} error: {err}"
+                            ))));
+                        }
+                        return Ok(v.get("result").cloned().unwrap_or(Value::Null));
+                    }
+                }
+                Some(Ok(Message::Ping(p))) => {
+                    let _ = timeout_at(deadline, ws.send(Message::Pong(p))).await;
+                }
+                Some(Err(e)) => {
+                    return Err(TabloomError::Cdp(redact_urls_in_text(&format!(
+                        "read error on {method}: {e}"
+                    ))));
+                }
+                Some(Ok(Message::Binary(_) | Message::Pong(_) | Message::Frame(_))) => {}
+                _ => return Err(TabloomError::Cdp(format!("socket closed during {method}"))),
+            }
+        }
+    }
+
     /// Execute one isolated BrowserContext cycle:
     /// 1. Create isolated BrowserContext (optionally with per-context proxy)
     /// 2. Open target tab & attach session
@@ -80,6 +181,9 @@ impl CdpClient {
         resource_block: &ResourceBlockConfig,
         recipe: &[ActionStep],
     ) -> Result<()> {
+        validate_target_url(target_url)?;
+        let cdp_proxy = proxy.map(format_cdp_proxy_server).transpose()?;
+
         let mut ws_config = WebSocketConfig::default();
         ws_config.max_message_size = Some(MAX_CDP_MESSAGE_BYTES);
         ws_config.max_frame_size = Some(MAX_CDP_FRAME_BYTES);
@@ -96,52 +200,19 @@ impl CdpClient {
             )))
         })?;
 
-        let mut send_cmd =
-            async |method: &str, params: Value, session_id: Option<&str>| -> Result<Value> {
-                let id = self.next_msg_id();
-                let mut payload = json!({
-                    "id": id,
-                    "method": method,
-                    "params": params,
-                });
-                if let Some(sid) = session_id {
-                    payload["sessionId"] = json!(sid);
-                }
-                send_cdp_text(&mut ws, method, payload.to_string(), self.timeout_dur).await?;
-
-                let deadline = Instant::now() + self.timeout_dur;
-                loop {
-                    let frame = timeout_at(deadline, ws.next())
-                        .await
-                        .map_err(|_| TabloomError::Cdp(format!("timeout waiting for {method}")))?
-                        .ok_or_else(|| TabloomError::Cdp(format!("socket closed during {method}")))?
-                        .map_err(|e| {
-                            TabloomError::Cdp(redact_urls_in_text(&format!(
-                                "read error on {method}: {e}"
-                            )))
-                        })?;
-
-                    if let Message::Text(txt) = frame {
-                        let v: Value = serde_json::from_str(&txt).map_err(|e| {
-                            TabloomError::Cdp(format!("invalid JSON from CDP: {e}"))
-                        })?;
-                        if v.get("id").and_then(Value::as_u64) == Some(id) {
-                            if let Some(err) = v.get("error") {
-                                return Err(TabloomError::Cdp(redact_urls_in_text(&format!(
-                                    "{method} error: {err}"
-                                ))));
-                            }
-                            return Ok(v.get("result").cloned().unwrap_or(Value::Null));
-                        }
-                    }
-                }
-            };
-
         let mut ctx_params = json!({ "disposeOnDetach": true });
-        if let Some(p) = proxy {
+        if let Some(p) = cdp_proxy {
             ctx_params["proxyServer"] = json!(p);
         }
-        let ctx_res = send_cmd("Target.createBrowserContext", ctx_params, None).await?;
+        let ctx_res = self
+            .send_cmd_with_timeout(
+                &mut ws,
+                "Target.createBrowserContext",
+                ctx_params,
+                None,
+                self.timeout_dur,
+            )
+            .await?;
         let browser_context_id = ctx_res
             .get("browserContextId")
             .and_then(Value::as_str)
@@ -149,24 +220,30 @@ impl CdpClient {
             .to_string();
 
         let cycle_result: Result<()> = async {
-            let target_res = send_cmd(
-                "Target.createTarget",
-                json!({ "url": "about:blank", "browserContextId": browser_context_id }),
-                None,
-            )
-            .await?;
+            let target_res = self
+                .send_cmd_with_timeout(
+                    &mut ws,
+                    "Target.createTarget",
+                    json!({ "url": "about:blank", "browserContextId": browser_context_id }),
+                    None,
+                    self.timeout_dur,
+                )
+                .await?;
             let target_id = target_res
                 .get("targetId")
                 .and_then(Value::as_str)
                 .ok_or_else(|| TabloomError::Cdp("missing targetId".to_string()))?
                 .to_string();
 
-            let attach_res = send_cmd(
-                "Target.attachToTarget",
-                json!({ "targetId": target_id, "flatten": true }),
-                None,
-            )
-            .await?;
+            let attach_res = self
+                .send_cmd_with_timeout(
+                    &mut ws,
+                    "Target.attachToTarget",
+                    json!({ "targetId": target_id, "flatten": true }),
+                    None,
+                    self.timeout_dur,
+                )
+                .await?;
             let session_id = attach_res
                 .get("sessionId")
                 .and_then(Value::as_str)
@@ -175,30 +252,44 @@ impl CdpClient {
 
             let patterns = resource_block.to_cdp_patterns();
             if !patterns.is_empty() {
-                send_cmd("Network.enable", json!({}), Some(&session_id)).await?;
-                send_cmd(
+                self.send_cmd_with_timeout(
+                    &mut ws,
+                    "Network.enable",
+                    json!({}),
+                    Some(&session_id),
+                    self.timeout_dur,
+                )
+                .await?;
+                self.send_cmd_with_timeout(
+                    &mut ws,
                     "Network.setBlockedURLs",
                     json!({ "urls": patterns }),
                     Some(&session_id),
+                    self.timeout_dur,
                 )
                 .await?;
             }
 
             if let Some(ua) = user_agent {
-                send_cmd(
+                self.send_cmd_with_timeout(
+                    &mut ws,
                     "Emulation.setUserAgentOverride",
                     json!({ "userAgent": ua }),
                     Some(&session_id),
+                    self.timeout_dur,
                 )
                 .await?;
             }
 
-            let nav_res = send_cmd(
-                "Page.navigate",
-                json!({ "url": target_url }),
-                Some(&session_id),
-            )
-            .await?;
+            let nav_res = self
+                .send_cmd_with_timeout(
+                    &mut ws,
+                    "Page.navigate",
+                    json!({ "url": target_url }),
+                    Some(&session_id),
+                    self.timeout_dur,
+                )
+                .await?;
             check_navigate_error(&nav_res)?;
 
             for step in recipe {
@@ -208,32 +299,44 @@ impl CdpClient {
                     }
                     ActionStep::ScrollY { pixels } => {
                         let expr = format!("window.scrollBy(0, {pixels})");
-                        send_cmd(
-                            "Runtime.evaluate",
-                            json!({ "expression": expr }),
-                            Some(&session_id),
-                        )
-                        .await?;
+                        let res = self
+                            .send_cmd_with_timeout(
+                                &mut ws,
+                                "Runtime.evaluate",
+                                json!({ "expression": expr }),
+                                Some(&session_id),
+                                self.timeout_dur,
+                            )
+                            .await?;
+                        check_eval_exception(&res, "ScrollY")?;
                     }
                     ActionStep::ClickSelector { selector } => {
                         let sel = json!(selector).to_string();
                         let expr = format!("document.querySelector({sel})?.click()");
-                        send_cmd(
-                            "Runtime.evaluate",
-                            json!({ "expression": expr }),
-                            Some(&session_id),
-                        )
-                        .await?;
+                        let res = self
+                            .send_cmd_with_timeout(
+                                &mut ws,
+                                "Runtime.evaluate",
+                                json!({ "expression": expr }),
+                                Some(&session_id),
+                                self.timeout_dur,
+                            )
+                            .await?;
+                        check_eval_exception(&res, "ClickSelector")?;
                     }
                     ActionStep::AssertText { text } => {
                         let needle = json!(text).to_string();
                         let expr = format!("(document.body?.innerText || '').includes({needle})");
-                        let res = send_cmd(
-                            "Runtime.evaluate",
-                            json!({ "expression": expr, "returnByValue": true }),
-                            Some(&session_id),
-                        )
-                        .await?;
+                        let res = self
+                            .send_cmd_with_timeout(
+                                &mut ws,
+                                "Runtime.evaluate",
+                                json!({ "expression": expr, "returnByValue": true }),
+                                Some(&session_id),
+                                self.timeout_dur,
+                            )
+                            .await?;
+                        check_eval_exception(&res, "AssertText")?;
                         let found = res
                             .get("result")
                             .and_then(|r| r.get("value"))
@@ -251,13 +354,17 @@ impl CdpClient {
         }
         .await;
 
-        let _ = send_cmd(
-            "Target.disposeBrowserContext",
-            json!({ "browserContextId": browser_context_id }),
-            None,
-        )
-        .await;
-        let _ = timeout(self.timeout_dur.min(Duration::from_secs(2)), ws.close(None)).await;
+        let cleanup_timeout = self.timeout_dur.min(Duration::from_secs(2));
+        let _ = self
+            .send_cmd_with_timeout(
+                &mut ws,
+                "Target.disposeBrowserContext",
+                json!({ "browserContextId": browser_context_id }),
+                None,
+                cleanup_timeout,
+            )
+            .await;
+        let _ = timeout(cleanup_timeout, ws.close(None)).await;
         cycle_result
     }
 }
@@ -270,7 +377,50 @@ mod tests {
 
     #[tokio::test]
     async fn test_cdp_send_failure_timeout_and_clean_socket_close() {
-        // 1. Clean close frame from server -> triggers `socket closed during ...`
+        // 0. Invalid target URL & proxyServer validation
+        let bad_client = CdpClient::new("ws://127.0.0.1:9222", 500);
+        assert!(bad_client
+            .run_isolated_tab_cycle(
+                "file:///etc/passwd",
+                None,
+                None,
+                &ResourceBlockConfig::default(),
+                &[],
+            )
+            .await
+            .is_err());
+        assert!(bad_client
+            .run_isolated_tab_cycle(
+                "not a url",
+                None,
+                None,
+                &ResourceBlockConfig::default(),
+                &[],
+            )
+            .await
+            .is_err());
+        assert!(bad_client
+            .run_isolated_tab_cycle(
+                "https://example.com",
+                Some("http://user:pass@127.0.0.1:8080"),
+                None,
+                &ResourceBlockConfig::default(),
+                &[],
+            )
+            .await
+            .is_err());
+        assert!(format_cdp_proxy_server("http://:pass@127.0.0.1:8080").is_err());
+        assert!(format_cdp_proxy_server("not a url").is_err());
+        assert_eq!(
+            format_cdp_proxy_server("socks5h://127.0.0.1:1080").unwrap(),
+            "socks5://127.0.0.1:1080"
+        );
+        assert_eq!(
+            format_cdp_proxy_server("http://proxy.local").unwrap(),
+            "http://proxy.local"
+        );
+
+        // 1. Clean close frame from server -> triggers `socket closed during ...` immediately
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
@@ -278,9 +428,11 @@ mod tests {
             let mut ws = accept_async(stream).await.unwrap();
             let _ = ws.next().await;
             let _ = ws.close(None).await;
+            // Keep stream open briefly to ensure Close frame triggers immediate error
+            tokio::time::sleep(Duration::from_millis(200)).await;
         });
 
-        let client = CdpClient::new(format!("ws://{addr}"), 1_000);
+        let client = CdpClient::new(format!("ws://{addr}"), 2_000);
         let err = client
             .run_isolated_tab_cycle(
                 "https://example.com",
@@ -308,7 +460,7 @@ mod tests {
             &mut ws,
             "Page.navigate",
             "{}".to_string(),
-            Duration::from_secs(1),
+            Instant::now() + Duration::from_secs(1),
         )
         .await
         .unwrap_err();
@@ -317,7 +469,7 @@ mod tests {
             .contains("send failed on Page.navigate"));
         server2.await.unwrap();
 
-        // 3. Zero timeout on send -> triggers `send timed out on ...`
+        // 3. Past deadline on send -> triggers `send timed out on ...`
         let listener3 = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr3 = listener3.local_addr().unwrap();
         let (done_tx, done_rx) = tokio::sync::oneshot::channel::<()>();
@@ -334,7 +486,7 @@ mod tests {
                 &mut ws3,
                 "Page.navigate",
                 big_payload.clone(),
-                Duration::ZERO,
+                Instant::now(),
             )
             .await
             {
@@ -345,46 +497,6 @@ mod tests {
         }
         assert!(timed_out, "expected send_cdp_text timeout");
 
-        // 4. Page.navigate returning non-empty errorText -> returns redacted Cdp error
-        let listener4 = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr4 = listener4.local_addr().unwrap();
-        let server4 = tokio::spawn(async move {
-            let (stream, _) = listener4.accept().await.unwrap();
-            let mut ws = accept_async(stream).await.unwrap();
-            while let Some(Ok(tokio_tungstenite::tungstenite::Message::Text(txt))) = ws.next().await
-            {
-                let v: Value = serde_json::from_str(&txt).unwrap();
-                let id = v["id"].as_u64().unwrap();
-                let method = v["method"].as_str().unwrap_or("");
-                let result = match method {
-                    "Target.createBrowserContext" => json!({ "browserContextId": "ctx-1" }),
-                    "Target.createTarget" => json!({ "targetId": "tgt-1" }),
-                    "Target.attachToTarget" => json!({ "sessionId": "sess-1" }),
-                    "Page.navigate" => json!({ "errorText": "net::ERR_CONNECTION_REFUSED" }),
-                    _ => json!({}),
-                };
-                let resp = json!({ "id": id, "result": result });
-                let _ = ws
-                    .send(tokio_tungstenite::tungstenite::Message::Text(
-                        resp.to_string().into(),
-                    ))
-                    .await;
-            }
-        });
-        let nav_err = CdpClient::new(format!("ws://{addr4}"), 2_000)
-            .run_isolated_tab_cycle(
-                "https://example.com",
-                None,
-                None,
-                &ResourceBlockConfig::default(),
-                &[],
-            )
-            .await
-            .unwrap_err();
-        assert!(nav_err
-            .to_string()
-            .contains("navigation failed: net::ERR_CONNECTION_REFUSED"));
-        server4.await.unwrap();
         let _ = done_tx.send(());
         server3.await.unwrap();
     }

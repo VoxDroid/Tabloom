@@ -58,6 +58,38 @@ export interface TranslationDict {
   nextPage: string;
   androidCdpNotice: string;
   aboutSummary: string;
+  blockImages: string;
+  blockMedia: string;
+  blockFonts: string;
+  blockCss: string;
+  blockTrackers: string;
+  enableProxyPool: string;
+  rotRoundRobin: string;
+  rotSticky: string;
+  rotRandom: string;
+  flagHeadless: string;
+  flagIncognito: string;
+  flagDisableGpu: string;
+  flagDisableExtensions: string;
+  flagDisableNotifications: string;
+  flagDisableDevShm: string;
+  flagNoSandbox: string;
+  flagStartMaximized: string;
+  statusLabel: string;
+  errorLabel: string;
+  exportedJsonMsg: string;
+  migratedV1Msg: string;
+  importedV2Msg: string;
+  importFailedPrefix: string;
+  exportedLogsMsg: string;
+  noLogsMsg: string;
+  studioNavAria: string;
+  cpuUsageAria: string;
+  ramUsageAria: string;
+  diskUsageAria: string;
+  runningLabel: string;
+  pausedLabel: string;
+  idleLabel: string;
 }
 
 export const TRANSLATIONS: Record<Language, TranslationDict> = {
@@ -119,6 +151,38 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
     nextPage: "Next",
     androidCdpNotice: "Android requires a remote CDP WebSocket endpoint (ws:// or wss://) for CDP/Dedicated modes.",
     aboutSummary: "Built with Tauri v2 + Svelte 5 + Rust, self-hosted JetBrainsMono Nerd Font, and 2D inline SVG studio icons. Supports Windows, macOS, Linux, and Android.",
+    blockImages: "Block Images",
+    blockMedia: "Block Media",
+    blockFonts: "Block Fonts",
+    blockCss: "Block CSS",
+    blockTrackers: "Block Trackers",
+    enableProxyPool: "Enable Proxy Pool",
+    rotRoundRobin: "Round Robin",
+    rotSticky: "Sticky Per Worker",
+    rotRandom: "Random",
+    flagHeadless: "Headless",
+    flagIncognito: "Incognito",
+    flagDisableGpu: "Disable GPU",
+    flagDisableExtensions: "Disable Extensions",
+    flagDisableNotifications: "Disable Notifications",
+    flagDisableDevShm: "Disable /dev/shm",
+    flagNoSandbox: "No Sandbox",
+    flagStartMaximized: "Start Maximized",
+    statusLabel: "STATUS:",
+    errorLabel: "ERROR:",
+    exportedJsonMsg: "Exported JSON into buffer below.",
+    migratedV1Msg: "Migrated legacy v1 settings!",
+    importedV2Msg: "Imported v2 settings!",
+    importFailedPrefix: "Import failed",
+    exportedLogsMsg: "Logs exported below.",
+    noLogsMsg: "No log entries to export.",
+    studioNavAria: "Studio navigation",
+    cpuUsageAria: "CPU usage",
+    ramUsageAria: "RAM usage",
+    diskUsageAria: "Disk usage",
+    runningLabel: "Running",
+    pausedLabel: "Paused",
+    idleLabel: "Idle",
   },
   ja: {
     appTitle: "TABLOOM",
@@ -178,6 +242,38 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
     nextPage: "次へ",
     androidCdpNotice: "AndroidでCDPモードを使用するにはリモートCDPエンドポイント（ws:// / wss://）が必要です。",
     aboutSummary: "Tauri v2 + Svelte 5 + Rust、セルフホスト JetBrainsMono Nerd Font、2DインラインSVGアイコンで構築。Windows、macOS、Linux、Androidに対応。",
+    blockImages: "画像を遮断",
+    blockMedia: "メディアを遮断",
+    blockFonts: "フォントを遮断",
+    blockCss: "CSSを遮断",
+    blockTrackers: "トラッカーを遮断",
+    enableProxyPool: "プロキシプールを有効化",
+    rotRoundRobin: "ラウンドロビン",
+    rotSticky: "ワーカー固定",
+    rotRandom: "ランダム",
+    flagHeadless: "ヘッドレス",
+    flagIncognito: "シークレット",
+    flagDisableGpu: "GPU無効化",
+    flagDisableExtensions: "拡張機能無効化",
+    flagDisableNotifications: "通知無効化",
+    flagDisableDevShm: "/dev/shm無効化",
+    flagNoSandbox: "サンドボックス無効",
+    flagStartMaximized: "最大化で起動",
+    statusLabel: "状態:",
+    errorLabel: "エラー:",
+    exportedJsonMsg: "下のバッファにJSONを出力しました。",
+    migratedV1Msg: "v1設定を移行しました。",
+    importedV2Msg: "v2設定を読み込みました。",
+    importFailedPrefix: "読み込み失敗",
+    exportedLogsMsg: "下にログを出力しました。",
+    noLogsMsg: "出力するログがありません。",
+    studioNavAria: "スタジオナビゲーション",
+    cpuUsageAria: "CPU使用率",
+    ramUsageAria: "RAM使用率",
+    diskUsageAria: "ディスク使用率",
+    runningLabel: "稼働中",
+    pausedLabel: "一時停止",
+    idleLabel: "待機中",
   },
   ko: {
     appTitle: "TABLOOM",
@@ -237,6 +333,38 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
     nextPage: "다음",
     androidCdpNotice: "Android에서 CDP 모드를 사용하려면 원격 CDP WebSocket 엔드포인트가 필요합니다.",
     aboutSummary: "Tauri v2 + Svelte 5 + Rust, 자체 호스팅 JetBrainsMono Nerd Font, 2D 인라인 SVG 아이콘으로 제작. Windows, macOS, Linux, Android 지원.",
+    blockImages: "이미지 차단",
+    blockMedia: "미디어 차단",
+    blockFonts: "글꼴 차단",
+    blockCss: "CSS 차단",
+    blockTrackers: "트래커 차단",
+    enableProxyPool: "프록시 풀 사용",
+    rotRoundRobin: "라운드 로빈",
+    rotSticky: "워커 고정",
+    rotRandom: "무작위",
+    flagHeadless: "헤드리스",
+    flagIncognito: "시크릿 모드",
+    flagDisableGpu: "GPU 비활성화",
+    flagDisableExtensions: "확장 프로그램 비활성화",
+    flagDisableNotifications: "알림 비활성화",
+    flagDisableDevShm: "/dev/shm 비활성화",
+    flagNoSandbox: "샌드박스 해제",
+    flagStartMaximized: "최대화 시작",
+    statusLabel: "상태:",
+    errorLabel: "오류:",
+    exportedJsonMsg: "아래 버퍼로 JSON을 내보냈습니다.",
+    migratedV1Msg: "v1 설정을 마이그레이션했습니다.",
+    importedV2Msg: "v2 설정을 가져왔습니다.",
+    importFailedPrefix: "가져오기 실패",
+    exportedLogsMsg: "아래에 로그를 내보냈습니다.",
+    noLogsMsg: "내보낼 로그가 없습니다.",
+    studioNavAria: "스튜디오 탐색",
+    cpuUsageAria: "CPU 사용률",
+    ramUsageAria: "RAM 사용률",
+    diskUsageAria: "디스크 사용률",
+    runningLabel: "실행 중",
+    pausedLabel: "일시정지",
+    idleLabel: "대기",
   },
   zh: {
     appTitle: "TABLOOM",
@@ -291,11 +419,43 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
     filterLogsPlaceholder: "过滤日志...",
     importPlaceholder: "在此粘贴 Tabloom v2 JSON 或旧版 v1 JSON...",
     dismiss: "关闭",
-    pageLabel: "第",
+    pageLabel: "页码",
     prevPage: "上一页",
     nextPage: "下一页",
     androidCdpNotice: "Android 设备使用 CDP 模式需要配置远程 CDP WebSocket 端点。",
     aboutSummary: "基于 Tauri v2 + Svelte 5 + Rust、自托管 JetBrainsMono Nerd Font 与 2D 内联 SVG 图标构建，支持 Windows、macOS、Linux 与 Android。",
+    blockImages: "拦截图片",
+    blockMedia: "拦截媒体",
+    blockFonts: "拦截字体",
+    blockCss: "拦截 CSS",
+    blockTrackers: "拦截追踪器",
+    enableProxyPool: "启用代理池",
+    rotRoundRobin: "轮询",
+    rotSticky: "按工作线程固定",
+    rotRandom: "随机",
+    flagHeadless: "无头模式",
+    flagIncognito: "无痕模式",
+    flagDisableGpu: "禁用 GPU",
+    flagDisableExtensions: "禁用扩展",
+    flagDisableNotifications: "禁用通知",
+    flagDisableDevShm: "禁用 /dev/shm",
+    flagNoSandbox: "禁用沙盒",
+    flagStartMaximized: "最大化启动",
+    statusLabel: "状态:",
+    errorLabel: "错误:",
+    exportedJsonMsg: "已将 JSON 导出至下方输入框。",
+    migratedV1Msg: "已迁移旧版 v1 设置。",
+    importedV2Msg: "已导入 v2 设置。",
+    importFailedPrefix: "导入失败",
+    exportedLogsMsg: "已在下方导出日志。",
+    noLogsMsg: "没有可导出的日志。",
+    studioNavAria: "工作室导航",
+    cpuUsageAria: "CPU 使用率",
+    ramUsageAria: "RAM 使用率",
+    diskUsageAria: "磁盘使用率",
+    runningLabel: "运行中",
+    pausedLabel: "已暂停",
+    idleLabel: "空闲",
   },
   fil: {
     appTitle: "TABLOOM",
@@ -355,6 +515,38 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
     nextPage: "Susunod",
     androidCdpNotice: "Kailangan ng remote CDP WebSocket endpoint sa Android para sa CDP mode.",
     aboutSummary: "Ginawa gamit ang Tauri v2 + Svelte 5 + Rust, self-hosted na JetBrainsMono Nerd Font, at mga 2D inline SVG icon para sa Windows, macOS, Linux, at Android.",
+    blockImages: "Harangin ang Larawan",
+    blockMedia: "Harangin ang Media",
+    blockFonts: "Harangin ang Font",
+    blockCss: "Harangin ang CSS",
+    blockTrackers: "Harangin ang Tracker",
+    enableProxyPool: "I-on ang Proxy Pool",
+    rotRoundRobin: "Round Robin",
+    rotSticky: "Nakatali sa Worker",
+    rotRandom: "Random",
+    flagHeadless: "Headless",
+    flagIncognito: "Incognito",
+    flagDisableGpu: "I-off ang GPU",
+    flagDisableExtensions: "I-off ang Extensions",
+    flagDisableNotifications: "I-off ang Notifications",
+    flagDisableDevShm: "I-off ang /dev/shm",
+    flagNoSandbox: "Walang Sandbox",
+    flagStartMaximized: "Simulan nang Naka-maximize",
+    statusLabel: "ESTADO:",
+    errorLabel: "ERROR:",
+    exportedJsonMsg: "Na-export ang JSON sa kahon sa ibaba.",
+    migratedV1Msg: "Na-migrate ang lumang v1 settings!",
+    importedV2Msg: "Na-import ang v2 settings!",
+    importFailedPrefix: "Nabigo ang pag-import",
+    exportedLogsMsg: "Na-export ang logs sa ibaba.",
+    noLogsMsg: "Walang log na mai-export.",
+    studioNavAria: "Nabigasyon ng studio",
+    cpuUsageAria: "Gamit sa CPU",
+    ramUsageAria: "Gamit sa RAM",
+    diskUsageAria: "Gamit sa Disk",
+    runningLabel: "Tumatakbo",
+    pausedLabel: "Naka-pause",
+    idleLabel: "Nakatigil",
   },
 };
 

@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 static TMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
+pub(crate) const MAX_LOG_SEARCH_BYTES: usize = 1024;
 
 use tabloom_core::config::MAX_SETTINGS_JSON_BYTES;
 use tabloom_core::{
@@ -34,6 +35,22 @@ impl Default for AppState {
     }
 }
 
+pub(crate) fn has_remote_cdp(profile: &JobProfile) -> bool {
+    profile
+        .cdp_endpoint
+        .as_deref()
+        .is_some_and(|ep| !ep.trim().is_empty())
+}
+
+pub(crate) fn validate_log_search(search: Option<&str>) -> Result<(), String> {
+    if search.is_some_and(|s| s.len() > MAX_LOG_SEARCH_BYTES) {
+        return Err(format!(
+            "search query must not exceed {MAX_LOG_SEARCH_BYTES} bytes"
+        ));
+    }
+    Ok(())
+}
+
 pub(crate) fn load_settings_from_path(path: &Path) -> AppSettings {
     let Ok(meta) = fs::metadata(path) else {
         return AppSettings::default();
@@ -49,7 +66,7 @@ pub(crate) fn load_settings_from_path(path: &Path) -> AppSettings {
 
 fn write_restricted_file(path: &Path, contents: &[u8]) -> Result<(), String> {
     let mut opts = fs::OpenOptions::new();
-    opts.write(true).create(true).truncate(true);
+    opts.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -60,7 +77,35 @@ fn write_restricted_file(path: &Path, contents: &[u8]) -> Result<(), String> {
         .map_err(|e| format!("failed to open settings temp file: {e}"))?;
     file.write_all(contents)
         .map_err(|e| format!("failed to write settings temp file: {e}"))?;
+    file.sync_all()
+        .map_err(|e| format!("failed to sync settings temp file: {e}"))?;
     Ok(())
+}
+
+fn rename_replacing(tmp: &Path, target: &Path) -> std::io::Result<()> {
+    #[cfg(not(windows))]
+    {
+        fs::rename(tmp, target)
+    }
+    #[cfg(windows)]
+    {
+        let mut last_err = None;
+        for attempt in 0..5 {
+            match fs::rename(tmp, target) {
+                Ok(()) => return Ok(()),
+                Err(e) => {
+                    let retryable = e.kind() == std::io::ErrorKind::PermissionDenied
+                        || matches!(e.raw_os_error(), Some(5) | Some(32));
+                    if !retryable || attempt == 4 {
+                        return Err(e);
+                    }
+                    last_err = Some(e);
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                }
+            }
+        }
+        Err(last_err.unwrap_or_else(|| std::io::Error::other("rename failed")))
+    }
 }
 
 pub(crate) fn persist_settings_to_path(
@@ -77,12 +122,20 @@ pub(crate) fn persist_settings_to_path(
         return Ok(());
     };
     if let Some(parent) = target.parent() {
+        let existed = parent.exists();
         fs::create_dir_all(parent).map_err(|e| format!("failed to create config dir: {e}"))?;
+        #[cfg(unix)]
+        if !existed {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+        }
+        #[cfg(not(unix))]
+        let _ = existed;
     }
     let seq = TMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
     let tmp = target.with_extension(format!("json.{}.{seq}.tmp", std::process::id()));
     write_restricted_file(&tmp, json.as_bytes())?;
-    if let Err(e) = fs::rename(&tmp, target) {
+    if let Err(e) = rename_replacing(&tmp, target) {
         let _ = fs::remove_file(&tmp);
         return Err(format!("failed to finalize settings file: {e}"));
     }
@@ -131,6 +184,19 @@ pub(crate) fn compute_telemetry(
     Ok((metrics, decision))
 }
 
+fn apply_window_lock(app: &tauri::AppHandle, lock_window_size: bool) {
+    #[cfg(desktop)]
+    {
+        if let Some(win) = app.get_webview_window("main") {
+            let _ = win.set_resizable(!lock_window_size);
+        }
+    }
+    #[cfg(not(desktop))]
+    {
+        let _ = (app, lock_window_size);
+    }
+}
+
 #[tauri::command]
 fn get_platform_capabilities() -> PlatformCapabilities {
     capabilities_for(detect_platform())
@@ -146,13 +212,18 @@ fn get_settings(state: State<'_, AppState>) -> AppSettings {
 }
 
 #[tauri::command]
-async fn save_settings(state: State<'_, AppState>, settings: AppSettings) -> Result<(), String> {
+async fn save_settings(
+    app: tauri::AppHandle,
+    state: State<'_, AppState>,
+    settings: AppSettings,
+) -> Result<(), String> {
     let _io = state.settings_io.lock().await;
     let path = state
         .settings_path
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .clone();
+    let lock_window_size = settings.lock_window_size;
     let settings_for_disk = settings.clone();
     tauri::async_runtime::spawn_blocking(move || {
         validate_and_persist_settings(path.as_deref(), &settings_for_disk)
@@ -160,6 +231,7 @@ async fn save_settings(state: State<'_, AppState>, settings: AppSettings) -> Res
     .await
     .map_err(|e| e.to_string())??;
     *state.settings.lock().unwrap_or_else(|e| e.into_inner()) = settings;
+    apply_window_lock(&app, lock_window_size);
     Ok(())
 }
 
@@ -177,6 +249,7 @@ async fn export_settings_json(state: State<'_, AppState>) -> Result<String, Stri
 
 #[tauri::command]
 async fn import_settings_json(
+    app: tauri::AppHandle,
     state: State<'_, AppState>,
     raw: String,
     legacy_v1: bool,
@@ -192,7 +265,9 @@ async fn import_settings_json(
     })
     .await
     .map_err(|e| e.to_string())??;
+    let lock_window_size = parsed.lock_window_size;
     *state.settings.lock().unwrap_or_else(|e| e.into_inner()) = parsed.clone();
+    apply_window_lock(&app, lock_window_size);
     Ok(parsed)
 }
 
@@ -201,10 +276,14 @@ async fn start_job(state: State<'_, AppState>, profile: JobProfile) -> Result<()
     validate_engine_for_platform(
         detect_platform(),
         profile.engine_mode,
-        profile.cdp_endpoint.is_some(),
+        has_remote_cdp(&profile),
     )
     .map_err(|e| e.to_string())?;
-    state.engine.start(profile).map_err(|e| e.to_string())
+    let engine = Arc::clone(&state.engine);
+    tauri::async_runtime::spawn_blocking(move || engine.start(profile))
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
 }
 
 #[tauri::command]
@@ -246,6 +325,7 @@ async fn get_logs(
     worker_id: Option<usize>,
     search: Option<String>,
 ) -> Result<Vec<LogEntry>, String> {
+    validate_log_search(search.as_deref())?;
     let engine = Arc::clone(&state.engine);
     tauri::async_runtime::spawn_blocking(move || {
         engine.logs().query(level, worker_id, search.as_deref())
@@ -275,12 +355,14 @@ pub fn run() {
             if let Ok(dir) = app.path().app_config_dir() {
                 let path = dir.join("settings.json");
                 let loaded = load_settings_from_path(&path);
+                let lock_window_size = loaded.lock_window_size;
                 let state = app.state::<AppState>();
                 *state.settings.lock().unwrap_or_else(|e| e.into_inner()) = loaded;
                 *state
                     .settings_path
                     .lock()
                     .unwrap_or_else(|e| e.into_inner()) = Some(path);
+                apply_window_lock(app.handle(), lock_window_size);
             }
             Ok(())
         })
@@ -306,12 +388,15 @@ pub fn run() {
     app.run(|app_handle, event| {
         if let RunEvent::Exit = event {
             let state = app_handle.state::<AppState>();
-            if state.engine.snapshot().running {
+            if state.engine.is_running() {
                 let engine = Arc::clone(&state.engine);
                 tauri::async_runtime::block_on(async move {
                     let _ = engine.stop().await;
                 });
             }
+            tauri::async_runtime::block_on(async {
+                let _io = state.settings_io.lock().await;
+            });
         }
     });
 }
@@ -377,6 +462,45 @@ mod tests {
         assert_eq!(migrated.language, tabloom_core::Language::Ja);
 
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn test_write_restricted_file_rejects_existing_and_sets_dir_mode() {
+        let dir = std::env::temp_dir().join(format!("tabloom_tauri_dir_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let path = dir.join("settings.json");
+
+        let settings = AppSettings::default();
+        validate_and_persist_settings(Some(&path), &settings).expect("save into new dir");
+        assert!(path.exists());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let dir_mode = fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+            assert_eq!(dir_mode, 0o700, "config dir must be owner-only 0700");
+        }
+
+        // create_new must reject overwriting an existing temp path
+        assert!(write_restricted_file(&path, b"{}").is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_has_remote_cdp_and_log_search_cap() {
+        let mut profile = JobProfile::default();
+        assert!(!has_remote_cdp(&profile));
+        profile.cdp_endpoint = Some("   ".to_string());
+        assert!(!has_remote_cdp(&profile));
+        profile.cdp_endpoint = Some("ws://127.0.0.1:9222/devtools/browser/1".to_string());
+        assert!(has_remote_cdp(&profile));
+
+        assert!(validate_log_search(None).is_ok());
+        assert!(validate_log_search(Some("ok")).is_ok());
+        let at_limit = "a".repeat(MAX_LOG_SEARCH_BYTES);
+        assert!(validate_log_search(Some(&at_limit)).is_ok());
+        let over_limit = "a".repeat(MAX_LOG_SEARCH_BYTES + 1);
+        assert!(validate_log_search(Some(&over_limit)).is_err());
     }
 
     #[test]
