@@ -2780,6 +2780,14 @@ mod tests {
             "invalid peer certificate: UnknownIssuer"
         ));
         assert!(!is_permanent_error_text("temporary connection reset"));
+        // Real unresolvable DNS error must be treated as permanent (non-retryable)
+        let dns_err = reqwest::Client::new()
+            .get("http://tabloom-nonexistent-host.invalid/")
+            .timeout(Duration::from_secs(2))
+            .send()
+            .await
+            .unwrap_err();
+        assert!(!is_retryable_error(&dns_err));
 
         // 5. Stop signal arriving during a failing request suppresses spurious cycle errors
         let drop_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

@@ -235,10 +235,6 @@ pub async fn run_cli_with_outcome(args: &[String]) -> Result<CliOutcome, String>
                     redact_urls_in_text(&args[3])
                 ));
             }
-            let meta = fs::metadata(path).map_err(|e| format!("{path}: {}", io_err(e)))?;
-            if meta.len() > MAX_SETTINGS_JSON_BYTES as u64 {
-                return Err(format!("{path}: profile file exceeds maximum allowed size"));
-            }
             let file = fs::File::open(path).map_err(|e| format!("{path}: {}", io_err(e)))?;
             let mut raw = String::new();
             file.take((MAX_SETTINGS_JSON_BYTES + 1) as u64)
@@ -447,6 +443,18 @@ mod tests {
         .await
         .is_err());
         let _ = std::fs::remove_file(&huge_path);
+
+        // Non-UTF8 profile file rejected
+        let bad_utf8 = uniq_tmp("cli_bad_utf8.json");
+        std::fs::write(&bad_utf8, [0xffu8, 0xfe]).unwrap();
+        assert!(run_cli(&[
+            "tabloom-cli".into(),
+            "run-profile".into(),
+            bad_utf8.to_string_lossy().to_string()
+        ])
+        .await
+        .is_err());
+        let _ = std::fs::remove_file(&bad_utf8);
 
         // Platform validation & active profile helper branches
         let cdp_prof = JobProfile {

@@ -187,12 +187,14 @@ impl CdpClient {
                 Some(&session_id),
             )
             .await?;
-            if let Some(err_text) = nav_res.get("errorText").and_then(Value::as_str) {
-                if !err_text.is_empty() {
-                    return Err(TabloomError::Cdp(redact_urls_in_text(&format!(
-                        "navigation failed: {err_text}"
-                    ))));
-                }
+            if let Some(err_text) = nav_res
+                .get("errorText")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                return Err(TabloomError::Cdp(redact_urls_in_text(&format!(
+                    "navigation failed: {err_text}"
+                ))));
             }
 
             for step in recipe {
@@ -363,9 +365,6 @@ mod tests {
                         resp.to_string().into(),
                     ))
                     .await;
-                if method == "Target.closeTarget" {
-                    break;
-                }
             }
         });
         let nav_err = CdpClient::new(format!("ws://{addr4}"), 2_000)
