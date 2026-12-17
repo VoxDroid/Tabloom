@@ -114,7 +114,7 @@ async fn execute_profile(profile: JobProfile) -> Result<CliOutcome, String> {
             eprintln!("engine error: {}", entry.message);
         }
     }
-    let json = serde_json::to_string_pretty(&snap).map_err(|e| e.to_string())?;
+    let json = serde_json::to_string_pretty(&snap).map_err(std::string::ToString::to_string)?;
     if code != 0 {
         Ok(CliOutcome::Interrupted(json, code))
     } else {
@@ -145,7 +145,8 @@ pub async fn run_cli_with_outcome(args: &[String]) -> Result<CliOutcome, String>
                 ));
             }
             let caps = capabilities_for(detect_platform());
-            let json = serde_json::to_string_pretty(&caps).map_err(|e| e.to_string())?;
+            let json =
+                serde_json::to_string_pretty(&caps).map_err(std::string::ToString::to_string)?;
             Ok(CliOutcome::Ok(json))
         }
         "run" => {

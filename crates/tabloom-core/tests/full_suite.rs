@@ -1477,7 +1477,7 @@ async fn test_round2_redaction_validation_and_lifecycle_hardening() {
     assert!(!utf8_cleaned.contains("Utf8Secret"));
     assert!(utf8_cleaned.contains("“https://***@example.com/path"));
     // Delimiter inside password before '@' must still redact credentials
-    let delim_msg = "failed via http://alice:p,a;ss@proxy.example:8080/path";
+    let delim_msg = "failed via http://alice:p,a;ss@proxy.example:8080/path);";
     let delim_cleaned = redact_urls_in_text(delim_msg);
     assert!(!delim_cleaned.contains("p,a;ss"));
     assert!(delim_cleaned.contains("http://***@proxy.example:8080/path"));
