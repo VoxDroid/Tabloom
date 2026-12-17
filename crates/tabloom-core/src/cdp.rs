@@ -181,12 +181,19 @@ impl CdpClient {
                 .await?;
             }
 
-            send_cmd(
+            let nav_res = send_cmd(
                 "Page.navigate",
                 json!({ "url": target_url }),
                 Some(&session_id),
             )
             .await?;
+            if let Some(err_text) = nav_res.get("errorText").and_then(Value::as_str) {
+                if !err_text.is_empty() {
+                    return Err(TabloomError::Cdp(redact_urls_in_text(&format!(
+                        "navigation failed: {err_text}"
+                    ))));
+                }
+            }
 
             for step in recipe {
                 match step {
@@ -227,9 +234,9 @@ impl CdpClient {
                             .and_then(Value::as_bool)
                             .unwrap_or(false);
                         if !found {
-                            return Err(TabloomError::Cdp(format!(
+                            return Err(TabloomError::Cdp(redact_urls_in_text(&format!(
                                 "assertion failed: text '{text}' not found"
-                            )));
+                            ))));
                         }
                     }
                 }
@@ -244,7 +251,7 @@ impl CdpClient {
             None,
         )
         .await;
-        let _ = timeout(self.timeout_dur, ws.close(None)).await;
+        let _ = timeout(self.timeout_dur.min(Duration::from_secs(2)), ws.close(None)).await;
         cycle_result
     }
 }

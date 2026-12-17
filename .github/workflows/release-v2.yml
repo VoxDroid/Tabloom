@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       tag_name:
-        description: 'Release tag (e.g. v2.0.0)'
+        description: 'Release tag (e.g. v2.0.1)'
         required: false
-        default: 'v2.0.0-preview'
+        default: 'v2.0.1'
 
 permissions:
   contents: read
@@ -105,7 +105,7 @@ jobs:
           RUSTFLAGS: "-C link-arg=-Wl,-z,max-page-size=16384"
         run: |
           npx --yes @tauri-apps/cli@2.13.1 android init --ci
-          cp -r src-tauri/icons/android/* src-tauri/gen/android/app/src/main/res/ || true
+          cp -r src-tauri/icons/android/* src-tauri/gen/android/app/src/main/res/
           python3 - <<'PY'
           from pathlib import Path
           import xml.etree.ElementTree as ET
@@ -188,11 +188,10 @@ jobs:
           ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
-          EVENT_NAME: ${{ github.event_name }}
-        run: |
+          run: |
           set -euo pipefail
           BUILD_TOOLS="$ANDROID_HOME/build-tools/35.0.0"
-          UNSIGNED_APK="$(find src-tauri/gen/android/app/build/outputs/apk -name '*.apk' -type f | head -n 1)"
+          UNSIGNED_APK="$(find src-tauri/gen/android/app/build/outputs/apk -path '*/release/*' -name '*unsigned*.apk' -type f)"
           if [ -z "$UNSIGNED_APK" ]; then
             echo "No APK found to sign" >&2
             exit 1

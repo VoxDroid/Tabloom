@@ -55,7 +55,7 @@ export const STUDIO_THEMES: ThemeMeta[] = [
 
 export function clampFontSize(fontSize: number): number {
   const n = Number.isFinite(fontSize) ? Math.round(fontSize) : 13;
-  return Math.min(20, Math.max(10, n));
+  return Math.min(24, Math.max(10, n));
 }
 
 export function applyTheme(theme: ThemeId, fontSize: number): void {

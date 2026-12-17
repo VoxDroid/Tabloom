@@ -1,6 +1,6 @@
 [package]
 name = "tabloom-app"
-version = "2.0.0"
+version = "2.0.1"
 description = "Tabloom v2 — Lightweight 100x Concurrent Browser & Web Task Studio"
 authors = ["VoxDroid"]
 edition = "2021"

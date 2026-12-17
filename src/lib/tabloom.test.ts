@@ -37,7 +37,7 @@ describe("Tabloom v2 TypeScript Core & Studio Assets (100% Coverage)", () => {
   it("exposes all 6 studio themes, clamps font size, and applies theme attributes to DOM", () => {
     expect(STUDIO_THEMES).toHaveLength(6);
     expect(clampFontSize(5)).toBe(10);
-    expect(clampFontSize(42)).toBe(20);
+    expect(clampFontSize(42)).toBe(24);
     expect(clampFontSize(Number.NaN)).toBe(13);
 
     for (const theme of STUDIO_THEMES) {

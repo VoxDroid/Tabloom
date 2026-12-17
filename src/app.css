@@ -47,7 +47,7 @@
   --surface: #1a1d1b;
   --elevated: #232724;
   --line: #2e3330;
-  --control-border: #66706a;
+  --control-border: #6f7a73;
   --text: #e6e8e4;
   --secondary: #a6ada7;
   --muted: #8c958f;
@@ -82,7 +82,7 @@
   --surface: #1c2028;
   --elevated: #252a34;
   --line: #313744;
-  --control-border: #667185;
+  --control-border: #717d93;
   --text: #e4e7ec;
   --secondary: #a1a9b7;
   --muted: #8a93a3;
@@ -770,7 +770,7 @@ textarea {
 
   .studio-main {
     order: 1;
-    padding: 14px 14px 20px;
+    padding: calc(14px + env(safe-area-inset-top, 0px)) calc(14px + env(safe-area-inset-right, 0px)) 20px calc(14px + env(safe-area-inset-left, 0px));
     overflow-y: auto;
     overflow-x: hidden;
     -webkit-overflow-scrolling: touch;
@@ -782,7 +782,7 @@ textarea {
     align-items: center;
     border-right: 0;
     border-top: 1px solid var(--line);
-    padding: 6px 8px calc(6px + env(safe-area-inset-bottom, 0px));
+    padding: 6px calc(8px + env(safe-area-inset-right, 0px)) calc(6px + env(safe-area-inset-bottom, 0px)) calc(8px + env(safe-area-inset-left, 0px));
     gap: 0;
     overflow-x: auto;
     overflow-y: hidden;

@@ -1,21 +1,25 @@
 use std::env;
 use std::fs;
+use std::io::Read;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 
 use tabloom_core::config::MAX_SETTINGS_JSON_BYTES;
+use tabloom_core::proxy::redact_urls_in_text;
 use tabloom_core::{
     capabilities_for, detect_platform, validate_engine_for_platform, AppSettings, EngineMode,
-    JobProfile, TabloomEngine, TargetPlatform, TimingConfig,
+    JobProfile, LogLevel, TabloomEngine, TargetPlatform, TimingConfig,
 };
 
 const CLI_HELP: &str = "Tabloom v2 CLI — Headless 100x Async Runner\n\
 Usage:\n\
   tabloom-cli info\n\
   tabloom-cli run --url <URL> [--concurrency N] [--iterations N] [--interval-ms N] [--timeout-ms N]\n\
-  tabloom-cli run-profile <profile.json>\n\
-  tabloom-cli --version";
+    Defaults: --concurrency 10, --iterations 1 (0 = infinite), --interval-ms 0, --timeout-ms 10000\n\
+  tabloom-cli run-profile <settings.json>\n\
+  tabloom-cli --version | -V\n\
+  tabloom-cli --help | -h";
 
 pub enum CliOutcome {
     Ok(String),
@@ -105,7 +109,12 @@ async fn execute_profile(profile: JobProfile) -> Result<CliOutcome, String> {
     }
 
     let snap = engine.snapshot();
-    let json = serde_json::to_string_pretty(&snap).unwrap_or_default();
+    if snap.total_errors > 0 {
+        for entry in engine.logs().query(Some(LogLevel::Error), None, None) {
+            eprintln!("engine error: {}", entry.message);
+        }
+    }
+    let json = serde_json::to_string_pretty(&snap).map_err(|e| e.to_string())?;
     if code != 0 {
         Ok(CliOutcome::Interrupted(json, code))
     } else {
@@ -130,10 +139,13 @@ pub async fn run_cli_with_outcome(args: &[String]) -> Result<CliOutcome, String>
                 if args[2] == "--help" || args[2] == "-h" {
                     return Ok(CliOutcome::Ok(CLI_HELP.to_string()));
                 }
-                return Err(format!("unexpected argument: {}", args[2]));
+                return Err(format!(
+                    "unexpected argument: {}",
+                    redact_urls_in_text(&args[2])
+                ));
             }
             let caps = capabilities_for(detect_platform());
-            let json = serde_json::to_string_pretty(&caps).unwrap_or_default();
+            let json = serde_json::to_string_pretty(&caps).map_err(|e| e.to_string())?;
             Ok(CliOutcome::Ok(json))
         }
         "run" => {
@@ -141,7 +153,7 @@ pub async fn run_cli_with_outcome(args: &[String]) -> Result<CliOutcome, String>
             let mut concurrency: usize = 10;
             let mut iterations: u64 = 1;
             let mut interval_ms: u64 = 0;
-            let mut timeout_ms: u64 = 5_000;
+            let mut timeout_ms: u64 = TimingConfig::default().timeout_ms;
 
             let mut i = 2;
             while i < args.len() {
@@ -190,7 +202,9 @@ pub async fn run_cli_with_outcome(args: &[String]) -> Result<CliOutcome, String>
                             .map_err(|_| "invalid --timeout-ms".to_string())?;
                         i += 2;
                     }
-                    other => return Err(format!("unknown argument: {other}")),
+                    other => {
+                        return Err(format!("unknown argument: {}", redact_urls_in_text(other)))
+                    }
                 }
             }
 
@@ -216,14 +230,25 @@ pub async fn run_cli_with_outcome(args: &[String]) -> Result<CliOutcome, String>
                 return Ok(CliOutcome::Ok(CLI_HELP.to_string()));
             }
             if args.len() > 3 {
-                return Err(format!("unexpected argument: {}", args[3]));
+                return Err(format!(
+                    "unexpected argument: {}",
+                    redact_urls_in_text(&args[3])
+                ));
             }
-            let meta = fs::metadata(path).map_err(io_err)?;
-            if meta.len() as usize > MAX_SETTINGS_JSON_BYTES {
-                return Err("profile file exceeds maximum allowed size".to_string());
+            let meta = fs::metadata(path).map_err(|e| format!("{path}: {}", io_err(e)))?;
+            if meta.len() > MAX_SETTINGS_JSON_BYTES as u64 {
+                return Err(format!("{path}: profile file exceeds maximum allowed size"));
             }
-            let raw = fs::read_to_string(path).map_err(io_err)?;
-            let settings = AppSettings::from_json(&raw).map_err(tabloom_err)?;
+            let file = fs::File::open(path).map_err(|e| format!("{path}: {}", io_err(e)))?;
+            let mut raw = String::new();
+            file.take((MAX_SETTINGS_JSON_BYTES + 1) as u64)
+                .read_to_string(&mut raw)
+                .map_err(|e| format!("{path}: {}", io_err(e)))?;
+            if raw.len() > MAX_SETTINGS_JSON_BYTES {
+                return Err(format!("{path}: profile file exceeds maximum allowed size"));
+            }
+            let settings =
+                AppSettings::from_json(&raw).map_err(|e| format!("{path}: {}", tabloom_err(e)))?;
             let profile = extract_active_profile(settings)?;
             execute_profile(profile).await
         }
