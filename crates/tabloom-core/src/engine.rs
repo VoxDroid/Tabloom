@@ -2769,9 +2769,17 @@ mod tests {
             Duration::from_secs(10)
         );
         assert_eq!(
+            attempt_timeout(Duration::from_secs(10), 2),
+            Duration::from_secs(6)
+        );
+        assert_eq!(
             attempt_timeout(Duration::from_millis(500), 0),
             Duration::from_millis(500)
         );
+        assert!(is_permanent_error_text(
+            "invalid peer certificate: UnknownIssuer"
+        ));
+        assert!(!is_permanent_error_text("temporary connection reset"));
 
         // 5. Stop signal arriving during a failing request suppresses spurious cycle errors
         let drop_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -3010,5 +3018,40 @@ Connection: close
         assert_eq!(stopped, CycleOutcome::Stopped);
         stopper.await.unwrap();
         srv3.await.unwrap();
+
+        // 4. Retry-After exceeding remaining active_budget fails fast instead of exhausting budget
+        let listener4 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr4 = listener4.local_addr().unwrap();
+        let srv4 = tokio::spawn(async move {
+            let (mut sock, _) = listener4.accept().await.unwrap();
+            let mut buf = [0u8; 512];
+            let _ = sock.read(&mut buf).await;
+            let _ = sock
+                .write_all(
+                    b"HTTP/1.1 429 Too Many Requests
+Retry-After: 60
+Content-Length: 0
+Connection: close
+
+",
+                )
+                .await;
+        });
+        let (_tx4, mut rx4) = watch::channel(ControlSignal::Run);
+        let ra_err = execute_http_cycle(
+            &pair,
+            &gate,
+            &mut rx4,
+            0,
+            0,
+            &format!("http://{addr4}/"),
+            None,
+            1_500,
+            1_000,
+        )
+        .await
+        .unwrap_err();
+        assert!(ra_err.to_string().contains("Remote HTTP 429"));
+        srv4.await.unwrap();
     }
 }

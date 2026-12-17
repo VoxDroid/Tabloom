@@ -338,6 +338,50 @@ mod tests {
             }
         }
         assert!(timed_out, "expected send_cdp_text timeout");
+
+        // 4. Page.navigate returning non-empty errorText -> returns redacted Cdp error
+        let listener4 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr4 = listener4.local_addr().unwrap();
+        let server4 = tokio::spawn(async move {
+            let (stream, _) = listener4.accept().await.unwrap();
+            let mut ws = accept_async(stream).await.unwrap();
+            while let Some(Ok(tokio_tungstenite::tungstenite::Message::Text(txt))) = ws.next().await
+            {
+                let v: Value = serde_json::from_str(&txt).unwrap();
+                let id = v["id"].as_u64().unwrap();
+                let method = v["method"].as_str().unwrap_or("");
+                let result = match method {
+                    "Target.createBrowserContext" => json!({ "browserContextId": "ctx-1" }),
+                    "Target.createTarget" => json!({ "targetId": "tgt-1" }),
+                    "Target.attachToTarget" => json!({ "sessionId": "sess-1" }),
+                    "Page.navigate" => json!({ "errorText": "net::ERR_CONNECTION_REFUSED" }),
+                    _ => json!({}),
+                };
+                let resp = json!({ "id": id, "result": result });
+                let _ = ws
+                    .send(tokio_tungstenite::tungstenite::Message::Text(
+                        resp.to_string().into(),
+                    ))
+                    .await;
+                if method == "Target.closeTarget" {
+                    break;
+                }
+            }
+        });
+        let nav_err = CdpClient::new(format!("ws://{addr4}"), 2_000)
+            .run_isolated_tab_cycle(
+                "https://example.com",
+                None,
+                None,
+                &ResourceBlockConfig::default(),
+                &[],
+            )
+            .await
+            .unwrap_err();
+        assert!(nav_err
+            .to_string()
+            .contains("navigation failed: net::ERR_CONNECTION_REFUSED"));
+        server4.await.unwrap();
         let _ = done_tx.send(());
         server3.await.unwrap();
     }

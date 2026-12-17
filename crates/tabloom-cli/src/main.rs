@@ -399,6 +399,13 @@ mod tests {
         // Error branches & missing flag values
         for err_args in [
             vec!["tabloom-cli", "unknown"],
+            vec!["tabloom-cli", "info", "http://alice:pw@example.com"],
+            vec![
+                "tabloom-cli",
+                "run-profile",
+                "a.json",
+                "http://alice:pw@example.com",
+            ],
             vec!["tabloom-cli", "run", "--bad"],
             vec!["tabloom-cli", "run", "--url"],
             vec!["tabloom-cli", "run", "--concurrency"],
@@ -453,6 +460,23 @@ mod tests {
             ..Default::default()
         };
         assert!(extract_active_profile(bad_settings).is_err());
+        // Exercise error-log emission branch when total_errors > 0
+        let err_run = run_cli(&[
+            "tabloom-cli".into(),
+            "run".into(),
+            "--url".into(),
+            "http://127.0.0.1:1/".into(),
+            "--concurrency".into(),
+            "1".into(),
+            "--iterations".into(),
+            "1".into(),
+            "--timeout-ms".into(),
+            "200".into(),
+        ])
+        .await
+        .unwrap();
+        assert!(err_run.contains("\"total_errors\": 1"));
+
         assert!(TabloomEngine::new(4).stop().await.is_err());
     }
 }
