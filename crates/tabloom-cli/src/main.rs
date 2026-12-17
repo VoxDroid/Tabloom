@@ -26,6 +26,10 @@ pub enum CliOutcome {
     Interrupted(String, u8),
 }
 
+fn json_err(err: serde_json::Error) -> String {
+    err.to_string()
+}
+
 fn tabloom_err(err: tabloom_core::TabloomError) -> String {
     err.to_string()
 }
@@ -114,7 +118,7 @@ async fn execute_profile(profile: JobProfile) -> Result<CliOutcome, String> {
             eprintln!("engine error: {}", entry.message);
         }
     }
-    let json = serde_json::to_string_pretty(&snap).map_err(std::string::ToString::to_string)?;
+    let json = serde_json::to_string_pretty(&snap).map_err(json_err)?;
     if code != 0 {
         Ok(CliOutcome::Interrupted(json, code))
     } else {
@@ -145,8 +149,7 @@ pub async fn run_cli_with_outcome(args: &[String]) -> Result<CliOutcome, String>
                 ));
             }
             let caps = capabilities_for(detect_platform());
-            let json =
-                serde_json::to_string_pretty(&caps).map_err(std::string::ToString::to_string)?;
+            let json = serde_json::to_string_pretty(&caps).map_err(json_err)?;
             Ok(CliOutcome::Ok(json))
         }
         "run" => {
@@ -486,6 +489,7 @@ mod tests {
         .unwrap();
         assert!(err_run.contains("\"total_errors\": 1"));
 
+        assert!(!json_err(serde_json::from_str::<serde_json::Value>("{").unwrap_err()).is_empty());
         assert!(TabloomEngine::new(4).stop().await.is_err());
     }
 }
