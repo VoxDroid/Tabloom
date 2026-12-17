@@ -1486,7 +1486,7 @@ async fn test_round2_redaction_validation_and_lifecycle_hardening() {
     let ctrl_proxy = ProxySelector::from_config(&ProxyPoolConfig {
         enabled: true,
         rotation: ProxyRotation::RoundRobin,
-        proxies: vec!["http://alice:pass@127.0.0.1:8080\n".into()],
+        proxies: vec!["http://alice:pass@127.0.0.1:8080\n/path".into()],
     });
     assert!(ctrl_proxy.is_err());
 
