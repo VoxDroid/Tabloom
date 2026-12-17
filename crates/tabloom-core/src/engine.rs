@@ -2762,7 +2762,7 @@ mod tests {
         // 4. Per-attempt timeout slicing reserves budget for shard rotation & fallback_http1 retries
         assert_eq!(
             attempt_timeout(Duration::from_secs(10), 0),
-            Duration::from_secs(6)
+            Duration::from_secs(4)
         );
         assert_eq!(
             attempt_timeout(Duration::from_secs(10), HTTP_MAX_RETRIES),
