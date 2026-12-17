@@ -17,6 +17,18 @@ use crate::proxy::redact_urls_in_text;
 const MAX_CDP_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_CDP_FRAME_BYTES: usize = 1024 * 1024;
 
+fn check_navigate_error(nav_res: &Value) -> Result<()> {
+    nav_res
+        .get("errorText")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map_or(Ok(()), |err_text| {
+            Err(TabloomError::Cdp(redact_urls_in_text(&format!(
+                "navigation failed: {err_text}"
+            ))))
+        })
+}
+
 async fn send_cdp_text(
     ws: &mut WebSocketStream<MaybeTlsStream<TcpStream>>,
     method: &str,
@@ -187,15 +199,7 @@ impl CdpClient {
                 Some(&session_id),
             )
             .await?;
-            if let Some(err_text) = nav_res
-                .get("errorText")
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-            {
-                return Err(TabloomError::Cdp(redact_urls_in_text(&format!(
-                    "navigation failed: {err_text}"
-                ))));
-            }
+            check_navigate_error(&nav_res)?;
 
             for step in recipe {
                 match step {

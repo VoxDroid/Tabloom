@@ -26,6 +26,15 @@ pub enum CliOutcome {
     Interrupted(String, u8),
 }
 
+fn emit_error_logs(engine: &TabloomEngine, total_errors: u64) {
+    if total_errors == 0 {
+        return;
+    }
+    for entry in engine.logs().query(Some(LogLevel::Error), None, None) {
+        eprintln!("engine error: {}", entry.message);
+    }
+}
+
 fn json_err(err: serde_json::Error) -> String {
     err.to_string()
 }
@@ -113,11 +122,7 @@ async fn execute_profile(profile: JobProfile) -> Result<CliOutcome, String> {
     }
 
     let snap = engine.snapshot();
-    if snap.total_errors > 0 {
-        for entry in engine.logs().query(Some(LogLevel::Error), None, None) {
-            eprintln!("engine error: {}", entry.message);
-        }
-    }
+    emit_error_logs(&engine, snap.total_errors);
     let json = serde_json::to_string_pretty(&snap).map_err(json_err)?;
     if code != 0 {
         Ok(CliOutcome::Interrupted(json, code))

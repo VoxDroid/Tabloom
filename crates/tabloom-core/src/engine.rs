@@ -906,6 +906,13 @@ impl From<reqwest::Error> for TabloomError {
     }
 }
 
+fn invalid_proxy_error(proxy_url: &str, err: &reqwest::Error) -> TabloomError {
+    TabloomError::InvalidProxy(
+        redact_url_credentials(proxy_url),
+        redact_urls_in_text(&err.to_string()),
+    )
+}
+
 fn build_http_client(
     timeout_ms: u64,
     pool_max: usize,
@@ -936,12 +943,7 @@ fn build_http_client(
             .http2_keep_alive_while_idle(true);
     }
     if let Some(p) = proxy_url {
-        let proxy_obj = reqwest::Proxy::all(p).map_err(|e| {
-            TabloomError::InvalidProxy(
-                redact_url_credentials(p),
-                redact_urls_in_text(&e.to_string()),
-            )
-        })?;
+        let proxy_obj = reqwest::Proxy::all(p).map_err(|e| invalid_proxy_error(p, &e))?;
         builder = builder.proxy(proxy_obj);
     }
     Ok(builder.build()?)
@@ -1068,6 +1070,37 @@ fn format_error_chain(err: &reqwest::Error) -> String {
     redact_urls_in_text(&out)
 }
 
+fn maybe_unwarm_shard(
+    pair: &HttpClientPair,
+    primary_shard: Option<usize>,
+    stopped: bool,
+    err: &reqwest::Error,
+) {
+    if !stopped && err.is_connect() && is_retryable_error(err) {
+        if let Some(shard_idx) = primary_shard {
+            pair.shard_warmed[shard_idx].store(false, Ordering::Release);
+        }
+    }
+}
+
+fn retry_sleep_dur(
+    retry_after_ms: Option<u64>,
+    attempt: u32,
+    worker_id: usize,
+    cycle: u64,
+    active_budget: Duration,
+    min_budget: Duration,
+) -> Option<Duration> {
+    if attempt >= HTTP_MAX_RETRIES || active_budget <= min_budget {
+        return None;
+    }
+    let max_sleep = active_budget.saturating_sub(min_budget);
+    let backoff = retry_after_ms.unwrap_or_else(|| retry_backoff_ms(attempt, worker_id, cycle));
+    retry_after_ms
+        .is_none_or(|ra| Duration::from_millis(ra) <= max_sleep)
+        .then(|| Duration::from_millis(backoff).min(max_sleep))
+}
+
 fn is_permanent_error_text(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
     lower.contains("invalid peer certificate")
@@ -1081,10 +1114,8 @@ fn is_permanent_error_text(text: &str) -> bool {
 }
 
 fn is_retryable_error(err: &reqwest::Error) -> bool {
-    if is_permanent_error_text(&format_error_chain(err)) {
-        return false;
-    }
-    err.is_connect() || err.is_timeout() || err.is_request() || err.is_body()
+    !is_permanent_error_text(&format_error_chain(err))
+        && (err.is_connect() || err.is_timeout() || err.is_request() || err.is_body())
 }
 
 fn retry_backoff_ms(attempt: u32, worker_id: usize, cycle: u64) -> u64 {
@@ -1416,13 +1447,7 @@ async fn execute_http_cycle(
                     }
                 }
                 SendWithGrace::Response(Err(e), stopped) => {
-                    if !stopped {
-                        if let Some(shard_idx) = primary_shard {
-                            if e.is_connect() && is_retryable_error(&e) {
-                                pair.shard_warmed[shard_idx].store(false, Ordering::Release);
-                            }
-                        }
-                    }
+                    maybe_unwarm_shard(pair, primary_shard, stopped, &e);
                     drop(warmup_guard);
                     (Err(e), stopped)
                 }
@@ -1444,17 +1469,15 @@ async fn execute_http_cycle(
             Ok((status, retry_after_ms)) => {
                 active_budget = active_budget.saturating_sub(attempt_elapsed);
                 let min_budget = Duration::from_millis(MIN_RETRY_BUDGET_MS);
-                if attempt < HTTP_MAX_RETRIES && active_budget > min_budget {
-                    let backoff = retry_after_ms
-                        .unwrap_or_else(|| retry_backoff_ms(attempt, worker_id, cycle));
-                    let max_sleep = active_budget.saturating_sub(min_budget);
-                    if retry_after_ms.is_some_and(|ra| Duration::from_millis(ra) > max_sleep) {
-                        return Err(TabloomError::Network(format!(
-                            "Remote HTTP {status} (rate limited / upstream busy)"
-                        )));
-                    }
+                if let Some(sleep_dur) = retry_sleep_dur(
+                    retry_after_ms,
+                    attempt,
+                    worker_id,
+                    cycle,
+                    active_budget,
+                    min_budget,
+                ) {
                     attempt += 1;
-                    let sleep_dur = Duration::from_millis(backoff).min(max_sleep);
                     let sleep_started = Instant::now();
                     if sleep_backoff_or_stop(rx, sleep_dur).await {
                         return Ok(CycleOutcome::Stopped);
@@ -3034,12 +3057,7 @@ Connection: close
             let _ = sock.read(&mut buf).await;
             let _ = sock
                 .write_all(
-                    b"HTTP/1.1 429 Too Many Requests
-Retry-After: 60
-Content-Length: 0
-Connection: close
-
-",
+                    b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 60\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
                 )
                 .await;
         });
