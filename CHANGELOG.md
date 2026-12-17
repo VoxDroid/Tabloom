@@ -2,7 +2,21 @@
 
 All notable changes to **Tabloom** (formerly *Advanced Tab Manager*) are documented in this file.
 
-## v2.0.0 (2026-12-16) — Latest
+## v2.0.1 (2026-12-17) — Latest
+
+Hotfix release addressing all findings from the 10-subagent adversarial audit.
+
+### Fixed & Hardened (`tabloom-core`, `tabloom-cli`, `src-tauri`, UI)
+- **TLS Trust Store & Non-Retryable Failures**: Enabled `rustls-tls-native-roots` alongside `rustls-tls-webpki-roots` for `reqwest` and `tokio-tungstenite`, and excluded permanent TLS/certificate and DNS errors from retry loops and `shard_warmed` resets.
+- **Retry-After Budget Guard & HTTP/1.1 Fallback**: Raised `MIN_RETRY_BUDGET_MS` to `500 ms` so `Retry-After` sleeps never exhaust the remaining budget into a guaranteed timeout, adjusted `attempt_timeout()` slicing so `fallback_http1` stays reachable at `timeout_ms = 5_000`, set `fallback_http1` to `pool_max = 0` for fresh sockets, and tuned HTTP/2 keep-alive (`10s` interval, `5s` timeout, `while_idle = true`).
+- **Concurrency & Rapid Lifecycle**: Acquired `shard_warmup_locks` before `in_flight_gate` permits, skipped body drain on transient/stopped responses, evicted `cached_http_pool` on forced stop drain to isolate rapid restarts from stragglers, reset `paused` on natural completion, prevented torn reads in `snapshot()`, and awaited aborted handles in `reap_straggler_handles()`.
+- **Security & Redaction**: Fixed `redact_urls_in_text()` for passwords containing delimiters, enforced ASCII control-character checks on proxy URIs and `cdp_endpoint`, redacted logs centrally inside `LogBuffer::push()`, redacted `reqwest::Proxy::all` and CLI argument errors, and added `errorText`/redaction checks in `cdp.rs`.
+- **CLI & Tauri Backend**: Aligned `tabloom-cli` default `timeout_ms` with `TimingConfig::default()` (`10_000 ms`), surfaced `engine.logs()` errors on `stderr`, fixed 32-bit size checks and bounded reads in `run-profile`, added `settings_io` async lock in `src-tauri` to eliminate save/import races, and removed `|| true` / filtered APK selection in `release-v2.yml`.
+- **UI, Accessibility & Translations**: Raised dark-theme `--control-border` contrast for WCAG 2.1 AA SC 1.4.11 (`>= 3.3:1`), added full `env(safe-area-inset-*)` mobile padding, integer-clamped Deck inputs, raised `font_size` cap to `24` matching Rust, updated `i18n.ts` `aboutSummary` strings across all 5 languages, and added WOFF2 font verification to `ci-v2.yml`.
+
+---
+
+## v2.0.0 (2026-12-16)
 
 Stable v2.0.0 release with HTTP/2 core engine hardening, a hairline-divided studio UI redesign, self-hosted typography, and flat 2D inline SVG icons.
 
@@ -20,7 +34,7 @@ Stable v2.0.0 release with HTTP/2 core engine hardening, a hairline-divided stud
 - **Content Security Policy**: Configured strict CSP in `src-tauri/tauri.conf.json` (`default-src 'self'`, no unsafe script execution).
 - **Credential Redaction**: Redacted embedded userinfo credentials in proxy and target URLs before logging or exposing worker snapshots.
 - **Bounded HTTP & CDP Safety**: Added per-cycle deadline enforcement, singleflight TTL DNS caching, and CDP handshake/response timeouts.
-- **Android Network & Page-Size Compliance**: Upgraded release builds to Android API 35 (`build-tools;35.0.0`, NDK 27), enabled 16 KB ELF page-size alignment (`zipalign -P 16`), replaced global `usesCleartextTraffic` with a scoped `network_security_config.xml` (`localhost`, `127.0.0.1`, `10.0.2.2`), and enforced fail-fast signing secret checks on tagged releases.
+- **Android Network & Page-Size Compliance**: Upgraded release builds to Android API 35 (`build-tools;35.0.0`, NDK 27), enabled 16 KB ELF page-size alignment (`zipalign -P 16`), replaced global `usesCleartextTraffic` with a scoped `network_security_config.xml` (`localhost`, `127.0.0.1`, `10.0.2.2`), and enforced fail-fast signing secret checks on all release workflow runs.
 
 ### Changed & Fixed
 - **CLI Graceful Shutdown**: Replaced `tokio::select!` with an `AtomicBool` + `ctrl_c` handler in `tabloom-cli`, ensuring clean engine shutdown and exit code `130` on `SIGINT`.

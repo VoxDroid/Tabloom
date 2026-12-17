@@ -39,7 +39,7 @@ const MAX_CLIENT_SHARDS: usize = 2;
 #[cfg(not(target_os = "android"))]
 const MAX_CLIENT_SHARDS: usize = 8;
 
-const MIN_RETRY_BUDGET_MS: u64 = 25;
+const MIN_RETRY_BUDGET_MS: u64 = 500;
 
 const DNS_CACHE_TTL_SECS: u64 = 120;
 const DNS_STALE_GRACE_SECS: u64 = 10;
@@ -624,7 +624,9 @@ impl TabloomEngine {
         let handles = std::mem::take(&mut *lock_unpoisoned(&run.handles));
         if graceful_timeout {
             // Let in-flight HTTP/2 requests finish cleanly in the background within STOP_DRAIN_CAP_MS
-            // instead of aborting all streams at once (avoids RST_STREAM storms and preserves the warm pool).
+            // instead of aborting all streams at once (avoids RST_STREAM storms).
+            // Evict cached_http_pool so rapid restarts do not share shard_warmup_locks with stragglers.
+            *lock_unpoisoned(&self.cached_http_pool) = None;
             tokio::spawn(reap_straggler_handles(
                 handles,
                 Duration::from_millis(STOP_DRAIN_CAP_MS),
@@ -687,6 +689,7 @@ impl TabloomEngine {
         let mut guard = lock_unpoisoned(&self.active_run);
         if guard.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, &run)) {
             *guard = None;
+            *lock_unpoisoned(&self.paused) = false;
         }
     }
 
@@ -696,14 +699,16 @@ impl TabloomEngine {
     }
 
     pub fn snapshot(&self) -> EngineSnapshot {
-        let workers = {
-            let active_workers_ref = lock_unpoisoned(&self.active_run)
-                .as_ref()
-                .map(|r| Arc::clone(&r.workers_ref));
-            match active_workers_ref {
-                Some(wref) => lock_unpoisoned(&wref).clone(),
+        let (running, paused, engine_mode, workers) = {
+            let active_guard = lock_unpoisoned(&self.active_run);
+            let running = active_guard.as_ref().is_some_and(|r| r.is_active());
+            let paused = *lock_unpoisoned(&self.paused);
+            let engine_mode = *lock_unpoisoned(&self.engine_mode);
+            let workers = match active_guard.as_ref() {
+                Some(r) => lock_unpoisoned(&r.workers_ref).clone(),
                 None => lock_unpoisoned(&self.workers).clone(),
-            }
+            };
+            (running, paused, engine_mode, workers)
         };
         let active_workers = workers
             .iter()
@@ -717,9 +722,9 @@ impl TabloomEngine {
         let completed_cycles = workers.iter().map(|w| w.cycle).sum();
         let total_errors = workers.iter().map(|w| w.errors).sum();
         EngineSnapshot {
-            running: self.is_running(),
-            paused: *lock_unpoisoned(&self.paused),
-            engine_mode: *lock_unpoisoned(&self.engine_mode),
+            running,
+            paused,
+            engine_mode,
             total_workers: workers.len(),
             active_workers,
             completed_cycles,
@@ -886,8 +891,7 @@ fn build_client_pair(
     }
     let shard_warmed = (0..shard_count).map(|_| AtomicBool::new(false)).collect();
     let shard_warmup_locks = (0..shard_count).map(|_| AsyncMutex::new(())).collect();
-    let fallback_http1 =
-        build_http_client(timeout_ms, pool_max.clamp(1, 16), proxy_url, resolver, true)?;
+    let fallback_http1 = build_http_client(timeout_ms, 0, proxy_url, resolver, true)?;
     Ok(HttpClientPair {
         primaries,
         shard_warmed,
@@ -900,6 +904,13 @@ impl From<reqwest::Error> for TabloomError {
     fn from(err: reqwest::Error) -> Self {
         Self::Network(format_error_chain(&err))
     }
+}
+
+fn invalid_proxy_error(proxy_url: &str, err: &reqwest::Error) -> TabloomError {
+    TabloomError::InvalidProxy(
+        redact_url_credentials(proxy_url),
+        redact_urls_in_text(&err.to_string()),
+    )
 }
 
 fn build_http_client(
@@ -927,13 +938,12 @@ fn build_http_client(
     } else {
         builder = builder
             .http2_adaptive_window(true)
-            .http2_keep_alive_interval(Some(Duration::from_secs(20)))
-            .http2_keep_alive_timeout(Duration::from_secs(10))
-            .http2_keep_alive_while_idle(false);
+            .http2_keep_alive_interval(Some(Duration::from_secs(10)))
+            .http2_keep_alive_timeout(Duration::from_secs(5))
+            .http2_keep_alive_while_idle(true);
     }
     if let Some(p) = proxy_url {
-        let proxy_obj = reqwest::Proxy::all(p)
-            .map_err(|e| TabloomError::InvalidProxy(redact_url_credentials(p), e.to_string()))?;
+        let proxy_obj = reqwest::Proxy::all(p).map_err(|e| invalid_proxy_error(p, &e))?;
         builder = builder.proxy(proxy_obj);
     }
     Ok(builder.build()?)
@@ -1060,8 +1070,52 @@ fn format_error_chain(err: &reqwest::Error) -> String {
     redact_urls_in_text(&out)
 }
 
+fn maybe_unwarm_shard(
+    pair: &HttpClientPair,
+    primary_shard: Option<usize>,
+    stopped: bool,
+    err: &reqwest::Error,
+) {
+    if !stopped && err.is_connect() && is_retryable_error(err) {
+        if let Some(shard_idx) = primary_shard {
+            pair.shard_warmed[shard_idx].store(false, Ordering::Release);
+        }
+    }
+}
+
+fn retry_sleep_dur(
+    retry_after_ms: Option<u64>,
+    attempt: u32,
+    worker_id: usize,
+    cycle: u64,
+    active_budget: Duration,
+    min_budget: Duration,
+) -> Option<Duration> {
+    if attempt >= HTTP_MAX_RETRIES || active_budget <= min_budget {
+        return None;
+    }
+    let max_sleep = active_budget.saturating_sub(min_budget);
+    let backoff = retry_after_ms.unwrap_or_else(|| retry_backoff_ms(attempt, worker_id, cycle));
+    retry_after_ms
+        .is_none_or(|ra| Duration::from_millis(ra) <= max_sleep)
+        .then(|| Duration::from_millis(backoff).min(max_sleep))
+}
+
+fn is_permanent_error_text(text: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    lower.contains("invalid peer certificate")
+        || lower.contains("unknownissuer")
+        || lower.contains("certificateexpired")
+        || lower.contains("notvalidforname")
+        || lower.contains("invalidcertificate")
+        || lower.contains("failed to lookup address information")
+        || lower.contains("dns error")
+        || lower.contains("addrnotavailable")
+}
+
 fn is_retryable_error(err: &reqwest::Error) -> bool {
-    err.is_connect() || err.is_timeout() || err.is_request() || err.is_body()
+    !is_permanent_error_text(&format_error_chain(err))
+        && (err.is_connect() || err.is_timeout() || err.is_request() || err.is_body())
 }
 
 fn retry_backoff_ms(attempt: u32, worker_id: usize, cycle: u64) -> u64 {
@@ -1072,7 +1126,10 @@ fn retry_backoff_ms(attempt: u32, worker_id: usize, cycle: u64) -> u64 {
 }
 
 fn attempt_timeout(active_budget: Duration, attempt: u32) -> Duration {
-    if attempt < HTTP_MAX_RETRIES && active_budget >= Duration::from_millis(2_000) {
+    if attempt < 2 && active_budget >= Duration::from_millis(1_200) {
+        let slice_ms = ((active_budget.as_millis() as u64) * 4 / 10).max(500);
+        Duration::from_millis(slice_ms)
+    } else if attempt < HTTP_MAX_RETRIES && active_budget >= Duration::from_millis(2_000) {
         let slice_ms = ((active_budget.as_millis() as u64) * 6 / 10).max(1_000);
         Duration::from_millis(slice_ms)
     } else {
@@ -1152,9 +1209,11 @@ async fn reap_straggler_handles(handles: Vec<JoinHandle<()>>, cap: Duration) {
             let _ = h.await;
             continue;
         }
+        let mut h = h;
         let abort_handle = h.abort_handle();
-        if timeout_at(deadline, h).await.is_err() {
+        if timeout_at(deadline, &mut h).await.is_err() {
             abort_handle.abort();
+            let _ = h.await;
         }
     }
 }
@@ -1299,11 +1358,6 @@ async fn execute_http_cycle(
             None
         };
 
-        let permit_deadline = TokioInstant::now() + permit_wait;
-        let Some(_permit) = acquire_permit_or_stop(gate, rx, permit_deadline).await? else {
-            return Ok(CycleOutcome::Stopped);
-        };
-
         let mut warmup_guard = if let Some(shard_idx) = primary_shard {
             let Some(guard) = acquire_warmup_or_stop(
                 &pair.shard_warmup_locks[shard_idx],
@@ -1317,6 +1371,11 @@ async fn execute_http_cycle(
             guard
         } else {
             None
+        };
+
+        let permit_deadline = TokioInstant::now() + permit_wait;
+        let Some(_permit) = acquire_permit_or_stop(gate, rx, permit_deadline).await? else {
+            return Ok(CycleOutcome::Stopped);
         };
 
         let req_started = Instant::now();
@@ -1353,39 +1412,42 @@ async fn execute_http_cycle(
                     }
                     let status = resp.status().as_u16();
                     let retry_after_ms = parse_retry_after_ms(resp.headers());
-                    let mut drained: usize = 0;
-                    let mut body_err: Option<reqwest::Error> = None;
-                    let drain_deadline = TokioInstant::now()
-                        + Duration::from_millis(BODY_DRAIN_TIMEOUT_MS).min(req_timeout);
-                    loop {
-                        match timeout_at(drain_deadline, resp.chunk()).await {
-                            Ok(Ok(Some(chunk))) => {
-                                drained = drained.saturating_add(chunk.len());
-                                if drained >= MAX_BODY_DRAIN_BYTES {
+                    if stopped
+                        || is_transient_status(status)
+                        || *rx.borrow_and_update() == ControlSignal::Stop
+                    {
+                        (Ok((status, retry_after_ms)), stopped)
+                    } else {
+                        let mut drained: usize = 0;
+                        let mut body_err: Option<reqwest::Error> = None;
+                        let drain_deadline = TokioInstant::now()
+                            + Duration::from_millis(BODY_DRAIN_TIMEOUT_MS).min(req_timeout);
+                        loop {
+                            match timeout_at(drain_deadline, resp.chunk()).await {
+                                Ok(Ok(Some(chunk))) => {
+                                    drained = drained.saturating_add(chunk.len());
+                                    if drained >= MAX_BODY_DRAIN_BYTES {
+                                        break;
+                                    }
+                                }
+                                Ok(Ok(None)) | Err(_) => break,
+                                Ok(Err(e)) => {
+                                    if !e.is_timeout() {
+                                        body_err = Some(e);
+                                    }
                                     break;
                                 }
                             }
-                            Ok(Ok(None)) | Err(_) => break,
-                            Ok(Err(e)) => {
-                                if !e.is_timeout() {
-                                    body_err = Some(e);
-                                }
-                                break;
-                            }
                         }
+                        let res = match body_err {
+                            Some(e) => Err(e),
+                            None => Ok((status, retry_after_ms)),
+                        };
+                        (res, stopped)
                     }
-                    let res = match body_err {
-                        Some(e) => Err(e),
-                        None => Ok((status, retry_after_ms)),
-                    };
-                    (res, stopped)
                 }
                 SendWithGrace::Response(Err(e), stopped) => {
-                    if let Some(shard_idx) = primary_shard {
-                        if is_retryable_error(&e) {
-                            pair.shard_warmed[shard_idx].store(false, Ordering::Release);
-                        }
-                    }
+                    maybe_unwarm_shard(pair, primary_shard, stopped, &e);
                     drop(warmup_guard);
                     (Err(e), stopped)
                 }
@@ -1406,15 +1468,16 @@ async fn execute_http_cycle(
             }
             Ok((status, retry_after_ms)) => {
                 active_budget = active_budget.saturating_sub(attempt_elapsed);
-                if attempt < HTTP_MAX_RETRIES
-                    && active_budget > Duration::from_millis(MIN_RETRY_BUDGET_MS)
-                {
-                    let backoff = retry_after_ms
-                        .unwrap_or_else(|| retry_backoff_ms(attempt, worker_id, cycle));
+                let min_budget = Duration::from_millis(MIN_RETRY_BUDGET_MS);
+                if let Some(sleep_dur) = retry_sleep_dur(
+                    retry_after_ms,
+                    attempt,
+                    worker_id,
+                    cycle,
+                    active_budget,
+                    min_budget,
+                ) {
                     attempt += 1;
-                    let max_sleep =
-                        active_budget.saturating_sub(Duration::from_millis(MIN_RETRY_BUDGET_MS));
-                    let sleep_dur = Duration::from_millis(backoff).min(max_sleep);
                     let sleep_started = Instant::now();
                     if sleep_backoff_or_stop(rx, sleep_dur).await {
                         return Ok(CycleOutcome::Stopped);
@@ -2496,8 +2559,8 @@ mod tests {
         });
         assert!(r1.is_ok());
         assert_eq!(r2, Err(TabloomError::NotRunning));
-        // Warm pool is preserved while stragglers drain in the background.
-        assert!(eng_abort.cached_http_pool.lock().unwrap().is_some());
+        // Cached pool is evicted on forced stop drain to isolate rapid restarts from stragglers.
+        assert!(eng_abort.cached_http_pool.lock().unwrap().is_none());
 
         // 4. Direct coverage for reap_straggler_handles (already-finished, finishes-in-cap, and wedged)
         let done_h = tokio::spawn(async {});
@@ -2652,7 +2715,7 @@ mod tests {
             0,
             &format!("http://{addr}/"),
             None,
-            500,
+            1_500,
             1_500,
         )
         .await
@@ -2720,16 +2783,32 @@ mod tests {
         // 4. Per-attempt timeout slicing reserves budget for shard rotation & fallback_http1 retries
         assert_eq!(
             attempt_timeout(Duration::from_secs(10), 0),
-            Duration::from_secs(6)
+            Duration::from_secs(4)
         );
         assert_eq!(
             attempt_timeout(Duration::from_secs(10), HTTP_MAX_RETRIES),
             Duration::from_secs(10)
         );
         assert_eq!(
+            attempt_timeout(Duration::from_secs(10), 2),
+            Duration::from_secs(6)
+        );
+        assert_eq!(
             attempt_timeout(Duration::from_millis(500), 0),
             Duration::from_millis(500)
         );
+        assert!(is_permanent_error_text(
+            "invalid peer certificate: UnknownIssuer"
+        ));
+        assert!(!is_permanent_error_text("temporary connection reset"));
+        // Real unresolvable DNS error must be treated as permanent (non-retryable)
+        let dns_err = reqwest::Client::new()
+            .get("http://tabloom-nonexistent-host.invalid/")
+            .timeout(Duration::from_secs(2))
+            .send()
+            .await
+            .unwrap_err();
+        assert!(!is_retryable_error(&dns_err));
 
         // 5. Stop signal arriving during a failing request suppresses spurious cycle errors
         let drop_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -2960,7 +3039,7 @@ Connection: close
             0,
             &format!("http://{addr3}/"),
             None,
-            5_000,
+            6_000,
             1_000,
         )
         .await
@@ -2968,5 +3047,35 @@ Connection: close
         assert_eq!(stopped, CycleOutcome::Stopped);
         stopper.await.unwrap();
         srv3.await.unwrap();
+
+        // 4. Retry-After exceeding remaining active_budget fails fast instead of exhausting budget
+        let listener4 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr4 = listener4.local_addr().unwrap();
+        let srv4 = tokio::spawn(async move {
+            let (mut sock, _) = listener4.accept().await.unwrap();
+            let mut buf = [0u8; 512];
+            let _ = sock.read(&mut buf).await;
+            let _ = sock
+                .write_all(
+                    b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 60\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await;
+        });
+        let (_tx4, mut rx4) = watch::channel(ControlSignal::Run);
+        let ra_err = execute_http_cycle(
+            &pair,
+            &gate,
+            &mut rx4,
+            0,
+            0,
+            &format!("http://{addr4}/"),
+            None,
+            1_500,
+            1_000,
+        )
+        .await
+        .unwrap_err();
+        assert!(ra_err.to_string().contains("Remote HTTP 429"));
+        srv4.await.unwrap();
     }
 }

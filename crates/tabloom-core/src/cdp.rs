@@ -17,6 +17,18 @@ use crate::proxy::redact_urls_in_text;
 const MAX_CDP_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
 const MAX_CDP_FRAME_BYTES: usize = 1024 * 1024;
 
+fn check_navigate_error(nav_res: &Value) -> Result<()> {
+    nav_res
+        .get("errorText")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map_or(Ok(()), |err_text| {
+            Err(TabloomError::Cdp(redact_urls_in_text(&format!(
+                "navigation failed: {err_text}"
+            ))))
+        })
+}
+
 async fn send_cdp_text(
     ws: &mut WebSocketStream<MaybeTlsStream<TcpStream>>,
     method: &str,
@@ -181,12 +193,13 @@ impl CdpClient {
                 .await?;
             }
 
-            send_cmd(
+            let nav_res = send_cmd(
                 "Page.navigate",
                 json!({ "url": target_url }),
                 Some(&session_id),
             )
             .await?;
+            check_navigate_error(&nav_res)?;
 
             for step in recipe {
                 match step {
@@ -227,9 +240,9 @@ impl CdpClient {
                             .and_then(Value::as_bool)
                             .unwrap_or(false);
                         if !found {
-                            return Err(TabloomError::Cdp(format!(
+                            return Err(TabloomError::Cdp(redact_urls_in_text(&format!(
                                 "assertion failed: text '{text}' not found"
-                            )));
+                            ))));
                         }
                     }
                 }
@@ -244,7 +257,7 @@ impl CdpClient {
             None,
         )
         .await;
-        let _ = timeout(self.timeout_dur, ws.close(None)).await;
+        let _ = timeout(self.timeout_dur.min(Duration::from_secs(2)), ws.close(None)).await;
         cycle_result
     }
 }
@@ -331,6 +344,47 @@ mod tests {
             }
         }
         assert!(timed_out, "expected send_cdp_text timeout");
+
+        // 4. Page.navigate returning non-empty errorText -> returns redacted Cdp error
+        let listener4 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr4 = listener4.local_addr().unwrap();
+        let server4 = tokio::spawn(async move {
+            let (stream, _) = listener4.accept().await.unwrap();
+            let mut ws = accept_async(stream).await.unwrap();
+            while let Some(Ok(tokio_tungstenite::tungstenite::Message::Text(txt))) = ws.next().await
+            {
+                let v: Value = serde_json::from_str(&txt).unwrap();
+                let id = v["id"].as_u64().unwrap();
+                let method = v["method"].as_str().unwrap_or("");
+                let result = match method {
+                    "Target.createBrowserContext" => json!({ "browserContextId": "ctx-1" }),
+                    "Target.createTarget" => json!({ "targetId": "tgt-1" }),
+                    "Target.attachToTarget" => json!({ "sessionId": "sess-1" }),
+                    "Page.navigate" => json!({ "errorText": "net::ERR_CONNECTION_REFUSED" }),
+                    _ => json!({}),
+                };
+                let resp = json!({ "id": id, "result": result });
+                let _ = ws
+                    .send(tokio_tungstenite::tungstenite::Message::Text(
+                        resp.to_string().into(),
+                    ))
+                    .await;
+            }
+        });
+        let nav_err = CdpClient::new(format!("ws://{addr4}"), 2_000)
+            .run_isolated_tab_cycle(
+                "https://example.com",
+                None,
+                None,
+                &ResourceBlockConfig::default(),
+                &[],
+            )
+            .await
+            .unwrap_err();
+        assert!(nav_err
+            .to_string()
+            .contains("navigation failed: net::ERR_CONNECTION_REFUSED"));
+        server4.await.unwrap();
         let _ = done_tx.send(());
         server3.await.unwrap();
     }

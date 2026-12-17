@@ -80,7 +80,7 @@ impl LogBuffer {
             timestamp_ms,
             level,
             worker_id,
-            message: message.into(),
+            message: crate::proxy::redact_urls_in_text(&message.into()),
         };
         if guard.entries.len() == guard.capacity {
             guard.entries.pop_front();

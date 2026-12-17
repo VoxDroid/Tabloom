@@ -45,11 +45,24 @@ pub fn redact_urls_in_text(input: &str) -> String {
             .map_or(0, |(idx, c)| idx + c.len_utf8());
         out.push_str(&rest[..scheme_start]);
         let after_scheme = &rest[scheme_start..];
-        let token_end = after_scheme
+        let mut token_end = after_scheme
             .find(|c: char| {
                 c.is_whitespace() || matches!(c, ')' | ']' | '}' | '"' | '\'' | ',' | ';')
             })
             .unwrap_or(after_scheme.len());
+        if !after_scheme[..token_end].contains('@') {
+            let ws_end = after_scheme
+                .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\''))
+                .unwrap_or(after_scheme.len());
+            if let Some(at_pos) = after_scheme[..ws_end].rfind('@') {
+                let tail_end = after_scheme[at_pos..]
+                    .find(|c: char| {
+                        c.is_whitespace() || matches!(c, ')' | ']' | '}' | '"' | '\'' | ',' | ';')
+                    })
+                    .map_or(ws_end, |rel| at_pos + rel);
+                token_end = tail_end;
+            }
+        }
         let token = &after_scheme[..token_end];
         out.push_str(&redact_url_credentials(token));
         rest = &after_scheme[token_end..];
@@ -97,8 +110,18 @@ impl ProxySelector {
                 format!("http://{trimmed}")
             };
             let safe_display = redact_url_credentials(trimmed);
-            let parsed = Url::parse(&normalized)
-                .map_err(|e| TabloomError::InvalidProxy(safe_display.clone(), e.to_string()))?;
+            if trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
+                return Err(TabloomError::InvalidProxy(
+                    safe_display,
+                    "proxy URL must not contain ASCII control characters".to_string(),
+                ));
+            }
+            let parsed = Url::parse(&normalized).map_err(|e| {
+                TabloomError::InvalidProxy(
+                    safe_display.clone(),
+                    redact_urls_in_text(&e.to_string()),
+                )
+            })?;
             let scheme = parsed.scheme();
             if !matches!(scheme, "http" | "https" | "socks5" | "socks5h") {
                 return Err(TabloomError::InvalidProxy(
@@ -142,8 +165,11 @@ impl ProxySelector {
             ProxyRotation::RoundRobin => self.cursor.fetch_add(1, Ordering::Relaxed) % len,
             ProxyRotation::StickyPerWorker => worker_id % len,
             ProxyRotation::Random => {
-                let mix = ((worker_id as u64).wrapping_mul(2862933555777941757))
-                    .wrapping_add(cycle.wrapping_mul(3037000493));
+                let mut mix = ((worker_id as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15))
+                    .wrapping_add(cycle.wrapping_mul(0xbf58_476d_1ce4_e5b9));
+                mix = (mix ^ (mix >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                mix = (mix ^ (mix >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+                mix ^= mix >> 31;
                 (mix as usize) % len
             }
         };

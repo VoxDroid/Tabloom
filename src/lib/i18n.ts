@@ -118,7 +118,7 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
     prevPage: "Prev",
     nextPage: "Next",
     androidCdpNotice: "Android requires a remote CDP WebSocket endpoint (ws:// or wss://) for CDP/Dedicated modes.",
-    aboutSummary: "Built with Tauri v2 + Svelte 5 + Rust and custom headless Blender cel-shaded studio icons. Supports Windows, macOS, Linux, and Android.",
+    aboutSummary: "Built with Tauri v2 + Svelte 5 + Rust, self-hosted JetBrainsMono Nerd Font, and 2D inline SVG studio icons. Supports Windows, macOS, Linux, and Android.",
   },
   ja: {
     appTitle: "TABLOOM",
@@ -177,7 +177,7 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
     prevPage: "前へ",
     nextPage: "次へ",
     androidCdpNotice: "AndroidでCDPモードを使用するにはリモートCDPエンドポイント（ws:// / wss://）が必要です。",
-    aboutSummary: "Tauri v2 + Svelte 5 + Rust とBlender製セルシェードアイコンで構築。Windows、macOS、Linux、Androidに対応。",
+    aboutSummary: "Tauri v2 + Svelte 5 + Rust、セルフホスト JetBrainsMono Nerd Font、2DインラインSVGアイコンで構築。Windows、macOS、Linux、Androidに対応。",
   },
   ko: {
     appTitle: "TABLOOM",
@@ -236,7 +236,7 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
     prevPage: "이전",
     nextPage: "다음",
     androidCdpNotice: "Android에서 CDP 모드를 사용하려면 원격 CDP WebSocket 엔드포인트가 필요합니다.",
-    aboutSummary: "Tauri v2 + Svelte 5 + Rust와 Blender 셀 셰이딩 아이콘으로 제작. Windows, macOS, Linux, Android 지원.",
+    aboutSummary: "Tauri v2 + Svelte 5 + Rust, 자체 호스팅 JetBrainsMono Nerd Font, 2D 인라인 SVG 아이콘으로 제작. Windows, macOS, Linux, Android 지원.",
   },
   zh: {
     appTitle: "TABLOOM",
@@ -295,7 +295,7 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
     prevPage: "上一页",
     nextPage: "下一页",
     androidCdpNotice: "Android 设备使用 CDP 模式需要配置远程 CDP WebSocket 端点。",
-    aboutSummary: "基于 Tauri v2 + Svelte 5 + Rust 及 Blender 卡通渲染图标构建，支持 Windows、macOS、Linux 与 Android。",
+    aboutSummary: "基于 Tauri v2 + Svelte 5 + Rust、自托管 JetBrainsMono Nerd Font 与 2D 内联 SVG 图标构建，支持 Windows、macOS、Linux 与 Android。",
   },
   fil: {
     appTitle: "TABLOOM",
@@ -354,10 +354,10 @@ export const TRANSLATIONS: Record<Language, TranslationDict> = {
     prevPage: "Nakaraan",
     nextPage: "Susunod",
     androidCdpNotice: "Kailangan ng remote CDP WebSocket endpoint sa Android para sa CDP mode.",
-    aboutSummary: "Ginawa gamit ang Tauri v2 + Svelte 5 + Rust at mga Blender cel-shaded icon para sa Windows, macOS, Linux, at Android.",
+    aboutSummary: "Ginawa gamit ang Tauri v2 + Svelte 5 + Rust, self-hosted na JetBrainsMono Nerd Font, at mga 2D inline SVG icon para sa Windows, macOS, Linux, at Android.",
   },
 };
 
 export function t(lang: Language): TranslationDict {
-  return TRANSLATIONS[lang];
+  return TRANSLATIONS[lang] ?? TRANSLATIONS.en;
 }

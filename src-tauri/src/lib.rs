@@ -19,6 +19,7 @@ pub struct AppState {
     pub telemetry: Arc<Mutex<TelemetryCollector>>,
     pub settings: Mutex<AppSettings>,
     pub settings_path: Mutex<Option<PathBuf>>,
+    pub settings_io: tauri::async_runtime::Mutex<()>,
 }
 
 impl Default for AppState {
@@ -28,6 +29,7 @@ impl Default for AppState {
             telemetry: Arc::new(Mutex::new(TelemetryCollector::new())),
             settings: Mutex::new(AppSettings::default()),
             settings_path: Mutex::new(None),
+            settings_io: tauri::async_runtime::Mutex::new(()),
         }
     }
 }
@@ -36,7 +38,7 @@ pub(crate) fn load_settings_from_path(path: &Path) -> AppSettings {
     let Ok(meta) = fs::metadata(path) else {
         return AppSettings::default();
     };
-    if meta.len() as usize > MAX_SETTINGS_JSON_BYTES {
+    if meta.len() > MAX_SETTINGS_JSON_BYTES as u64 {
         return AppSettings::default();
     }
     let Ok(raw) = fs::read_to_string(path) else {
@@ -145,6 +147,7 @@ fn get_settings(state: State<'_, AppState>) -> AppSettings {
 
 #[tauri::command]
 async fn save_settings(state: State<'_, AppState>, settings: AppSettings) -> Result<(), String> {
+    let _io = state.settings_io.lock().await;
     let path = state
         .settings_path
         .lock()
@@ -178,6 +181,7 @@ async fn import_settings_json(
     raw: String,
     legacy_v1: bool,
 ) -> Result<AppSettings, String> {
+    let _io = state.settings_io.lock().await;
     let path = state
         .settings_path
         .lock()

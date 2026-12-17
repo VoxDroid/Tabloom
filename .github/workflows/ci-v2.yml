@@ -61,7 +61,18 @@ jobs:
               assert os.path.isfile(p), f"Missing {p}"
               iw, ih, ict = read_png_info(p)
               assert ict == 6, f"{p} must be RGBA (color_type=6), got {ict}"
-          print(f"Verified {len(required_tauri)} Tauri/Android assets and {len(required_ui)} UI icon assets.")
+          required_fonts = [
+              "JetBrainsMonoNerdFont-Regular.woff2",
+              "JetBrainsMonoNerdFont-Medium.woff2",
+              "JetBrainsMonoNerdFont-SemiBold.woff2",
+              "JetBrainsMonoNerdFont-Bold.woff2",
+          ]
+          for fname in required_fonts:
+              fp = os.path.join("src/lib/assets/fonts", fname)
+              assert os.path.isfile(fp), f"Missing {fp}"
+              with open(fp, "rb") as ff:
+                  assert ff.read(4) == b"wOF2", f"{fp} is not a valid WOFF2 font"
+          print(f"Verified {len(required_tauri)} Tauri/Android assets, {len(required_ui)} UI icon assets, and {len(required_fonts)} WOFF2 fonts.")
           EOF
 
   rust-core-and-cli:

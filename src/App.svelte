@@ -473,7 +473,13 @@
               value={activeProfile.concurrency}
               oninput={(e) =>
                 updateActiveProfile(
-                  (p) => { p.concurrency = Math.min(10000, Math.max(1, Number((e.currentTarget as HTMLInputElement).value) || 1)); },
+                  (p) => {
+                    const el = e.currentTarget as HTMLInputElement;
+                    const raw = Number(el.value);
+                    const n = Number.isFinite(raw) ? Math.trunc(raw) : 1;
+                    p.concurrency = Math.min(10000, Math.max(1, n));
+                    el.value = String(p.concurrency);
+                  },
                 )}
             />
             <div class="preset-row">
@@ -501,7 +507,13 @@
               value={activeProfile.iterations}
               oninput={(e) =>
                 updateActiveProfile(
-                  (p) => { p.iterations = Math.max(0, Number((e.currentTarget as HTMLInputElement).value) || 0); },
+                  (p) => {
+                    const el = e.currentTarget as HTMLInputElement;
+                    const raw = Number(el.value);
+                    const n = Number.isFinite(raw) ? Math.trunc(raw) : 0;
+                    p.iterations = Math.max(0, n);
+                    el.value = String(p.iterations);
+                  },
                 )}
             />
           </div>
@@ -517,7 +529,13 @@
               value={activeProfile.timing.interval_ms}
               oninput={(e) =>
                 updateActiveProfile(
-                  (p) => { p.timing.interval_ms = Math.min(300000, Math.max(0, Number((e.currentTarget as HTMLInputElement).value) || 0)); },
+                  (p) => {
+                    const el = e.currentTarget as HTMLInputElement;
+                    const raw = Number(el.value);
+                    const n = Number.isFinite(raw) ? Math.trunc(raw) : 0;
+                    p.timing.interval_ms = Math.min(300000, Math.max(0, n));
+                    el.value = String(p.timing.interval_ms);
+                  },
                 )}
             />
           </div>
@@ -533,7 +551,13 @@
               value={activeProfile.timing.jitter_ms}
               oninput={(e) =>
                 updateActiveProfile(
-                  (p) => { p.timing.jitter_ms = Math.min(300000, Math.max(0, Number((e.currentTarget as HTMLInputElement).value) || 0)); },
+                  (p) => {
+                    const el = e.currentTarget as HTMLInputElement;
+                    const raw = Number(el.value);
+                    const n = Number.isFinite(raw) ? Math.trunc(raw) : 0;
+                    p.timing.jitter_ms = Math.min(300000, Math.max(0, n));
+                    el.value = String(p.timing.jitter_ms);
+                  },
                 )}
             />
           </div>
@@ -926,7 +950,7 @@
               class="cel-input"
               type="number"
               min="10"
-              max="20"
+              max="24"
               value={settings.font_size}
               onchange={(e) => {
                 settings.font_size = clampFontSize(Number((e.currentTarget as HTMLInputElement).value));
@@ -961,7 +985,7 @@
       <section class="cel-panel" style="display:flex; gap:18px; align-items:center; flex-wrap:wrap;">
         <span class="ico-wrap ico-hero" role="img" aria-label="Tabloom Emblem">{@html STUDIO_SVG_ICONS.logo}</span>
         <div>
-          <h2 style="margin:0 0 6px;">{dict.appTitle} v2.0.0</h2>
+          <h2 style="margin:0 0 6px;">{dict.appTitle} v2.0.1</h2>
           <p style="margin:0 0 8px; color:var(--muted);">{dict.subtitle}</p>
           <p style="margin:0;">{dict.aboutSummary}</p>
         </div>

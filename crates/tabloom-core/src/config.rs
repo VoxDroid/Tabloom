@@ -479,8 +479,18 @@ impl JobProfile {
         ) {
             if let Some(ep) = &self.cdp_endpoint {
                 let safe_display = redact_url_credentials(ep);
-                let parsed = Url::parse(ep)
-                    .map_err(|e| TabloomError::InvalidUrl(safe_display.clone(), e.to_string()))?;
+                if has_ascii_control_chars(ep) {
+                    return Err(TabloomError::InvalidUrl(
+                        safe_display,
+                        "CDP endpoint must not contain control characters".to_string(),
+                    ));
+                }
+                let parsed = Url::parse(ep).map_err(|e| {
+                    TabloomError::InvalidUrl(
+                        safe_display.clone(),
+                        crate::proxy::redact_urls_in_text(&e.to_string()),
+                    )
+                })?;
                 if parsed.scheme() != "ws" && parsed.scheme() != "wss" {
                     return Err(TabloomError::InvalidUrl(
                         safe_display,

@@ -105,7 +105,7 @@ describe("App.svelte Studio UI", () => {
 
     // About
     await fireEvent.click(screen.getByRole("button", { name: /情報/i }));
-    expect(screen.getByText(/TABLOOM v2.0.0/i)).toBeTruthy();
+    expect(screen.getByText(/TABLOOM v2.0.1/i)).toBeTruthy();
   });
 
   it("surfaces error banners on startJob, clearLogs, saveSettings, and import failures plus throttle warning", async () => {

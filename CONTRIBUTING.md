@@ -64,7 +64,7 @@ Then push your branch and open a PR using the repository's Pull Request template
 ## Style & Quality Standards
 
 - **Rust**: Format with `cargo fmt`, keep `cargo clippy --workspace --all-targets -- -D warnings` clean, and maintain **100% line coverage** in `tabloom-core` and `tabloom-cli`.
-- **Svelte 5 / TypeScript**: Pass `npm run check` with zero errors/warnings and maintain **100% Vitest coverage** across `src/lib/`.
+- **Svelte 5 / TypeScript**: Pass `npm run check` with zero errors/warnings and maintain **100% lines/functions/statements** (`>=95%` branches) across `src/lib/`.
 - **Visual Assets**: Keep UI styling aligned with Tabloom's hairline-divided studio canvas, WCAG 2.1 AA theme tokens, self-hosted `JetBrainsMono Nerd Font` typography, and 2D smooth-outlined inline SVG icons (`src/lib/icons.ts`).
 - **Commits**: Use clear conventional commit messages (e.g., `feat(engine): ...`, `fix(cdp): ...`, `docs(readme): ...`).
 

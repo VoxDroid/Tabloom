@@ -1,25 +1,42 @@
 use std::env;
 use std::fs;
+use std::io::Read;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::Arc;
 
 use tabloom_core::config::MAX_SETTINGS_JSON_BYTES;
+use tabloom_core::proxy::redact_urls_in_text;
 use tabloom_core::{
     capabilities_for, detect_platform, validate_engine_for_platform, AppSettings, EngineMode,
-    JobProfile, TabloomEngine, TargetPlatform, TimingConfig,
+    JobProfile, LogLevel, TabloomEngine, TargetPlatform, TimingConfig,
 };
 
 const CLI_HELP: &str = "Tabloom v2 CLI — Headless 100x Async Runner\n\
 Usage:\n\
   tabloom-cli info\n\
   tabloom-cli run --url <URL> [--concurrency N] [--iterations N] [--interval-ms N] [--timeout-ms N]\n\
-  tabloom-cli run-profile <profile.json>\n\
-  tabloom-cli --version";
+    Defaults: --concurrency 10, --iterations 1 (0 = infinite), --interval-ms 0, --timeout-ms 10000\n\
+  tabloom-cli run-profile <settings.json>\n\
+  tabloom-cli --version | -V\n\
+  tabloom-cli --help | -h";
 
 pub enum CliOutcome {
     Ok(String),
     Interrupted(String, u8),
+}
+
+fn emit_error_logs(engine: &TabloomEngine, total_errors: u64) {
+    if total_errors == 0 {
+        return;
+    }
+    for entry in engine.logs().query(Some(LogLevel::Error), None, None) {
+        eprintln!("engine error: {}", entry.message);
+    }
+}
+
+fn json_err(err: serde_json::Error) -> String {
+    err.to_string()
 }
 
 fn tabloom_err(err: tabloom_core::TabloomError) -> String {
@@ -105,7 +122,8 @@ async fn execute_profile(profile: JobProfile) -> Result<CliOutcome, String> {
     }
 
     let snap = engine.snapshot();
-    let json = serde_json::to_string_pretty(&snap).unwrap_or_default();
+    emit_error_logs(&engine, snap.total_errors);
+    let json = serde_json::to_string_pretty(&snap).map_err(json_err)?;
     if code != 0 {
         Ok(CliOutcome::Interrupted(json, code))
     } else {
@@ -130,10 +148,13 @@ pub async fn run_cli_with_outcome(args: &[String]) -> Result<CliOutcome, String>
                 if args[2] == "--help" || args[2] == "-h" {
                     return Ok(CliOutcome::Ok(CLI_HELP.to_string()));
                 }
-                return Err(format!("unexpected argument: {}", args[2]));
+                return Err(format!(
+                    "unexpected argument: {}",
+                    redact_urls_in_text(&args[2])
+                ));
             }
             let caps = capabilities_for(detect_platform());
-            let json = serde_json::to_string_pretty(&caps).unwrap_or_default();
+            let json = serde_json::to_string_pretty(&caps).map_err(json_err)?;
             Ok(CliOutcome::Ok(json))
         }
         "run" => {
@@ -141,7 +162,7 @@ pub async fn run_cli_with_outcome(args: &[String]) -> Result<CliOutcome, String>
             let mut concurrency: usize = 10;
             let mut iterations: u64 = 1;
             let mut interval_ms: u64 = 0;
-            let mut timeout_ms: u64 = 5_000;
+            let mut timeout_ms: u64 = TimingConfig::default().timeout_ms;
 
             let mut i = 2;
             while i < args.len() {
@@ -190,7 +211,9 @@ pub async fn run_cli_with_outcome(args: &[String]) -> Result<CliOutcome, String>
                             .map_err(|_| "invalid --timeout-ms".to_string())?;
                         i += 2;
                     }
-                    other => return Err(format!("unknown argument: {other}")),
+                    other => {
+                        return Err(format!("unknown argument: {}", redact_urls_in_text(other)))
+                    }
                 }
             }
 
@@ -216,14 +239,21 @@ pub async fn run_cli_with_outcome(args: &[String]) -> Result<CliOutcome, String>
                 return Ok(CliOutcome::Ok(CLI_HELP.to_string()));
             }
             if args.len() > 3 {
-                return Err(format!("unexpected argument: {}", args[3]));
+                return Err(format!(
+                    "unexpected argument: {}",
+                    redact_urls_in_text(&args[3])
+                ));
             }
-            let meta = fs::metadata(path).map_err(io_err)?;
-            if meta.len() as usize > MAX_SETTINGS_JSON_BYTES {
-                return Err("profile file exceeds maximum allowed size".to_string());
+            let file = fs::File::open(path).map_err(|e| format!("{path}: {}", io_err(e)))?;
+            let mut raw = String::new();
+            file.take((MAX_SETTINGS_JSON_BYTES + 1) as u64)
+                .read_to_string(&mut raw)
+                .map_err(|e| format!("{path}: {}", io_err(e)))?;
+            if raw.len() > MAX_SETTINGS_JSON_BYTES {
+                return Err(format!("{path}: profile file exceeds maximum allowed size"));
             }
-            let raw = fs::read_to_string(path).map_err(io_err)?;
-            let settings = AppSettings::from_json(&raw).map_err(tabloom_err)?;
+            let settings =
+                AppSettings::from_json(&raw).map_err(|e| format!("{path}: {}", tabloom_err(e)))?;
             let profile = extract_active_profile(settings)?;
             execute_profile(profile).await
         }
@@ -374,6 +404,13 @@ mod tests {
         // Error branches & missing flag values
         for err_args in [
             vec!["tabloom-cli", "unknown"],
+            vec!["tabloom-cli", "info", "http://alice:pw@example.com"],
+            vec![
+                "tabloom-cli",
+                "run-profile",
+                "a.json",
+                "http://alice:pw@example.com",
+            ],
             vec!["tabloom-cli", "run", "--bad"],
             vec!["tabloom-cli", "run", "--url"],
             vec!["tabloom-cli", "run", "--concurrency"],
@@ -416,6 +453,18 @@ mod tests {
         .is_err());
         let _ = std::fs::remove_file(&huge_path);
 
+        // Non-UTF8 profile file rejected
+        let bad_utf8 = uniq_tmp("cli_bad_utf8.json");
+        std::fs::write(&bad_utf8, [0xffu8, 0xfe]).unwrap();
+        assert!(run_cli(&[
+            "tabloom-cli".into(),
+            "run-profile".into(),
+            bad_utf8.to_string_lossy().to_string()
+        ])
+        .await
+        .is_err());
+        let _ = std::fs::remove_file(&bad_utf8);
+
         // Platform validation & active profile helper branches
         let cdp_prof = JobProfile {
             engine_mode: EngineMode::PooledCdp,
@@ -428,6 +477,24 @@ mod tests {
             ..Default::default()
         };
         assert!(extract_active_profile(bad_settings).is_err());
+        // Exercise error-log emission branch when total_errors > 0
+        let err_run = run_cli(&[
+            "tabloom-cli".into(),
+            "run".into(),
+            "--url".into(),
+            "http://127.0.0.1:1/".into(),
+            "--concurrency".into(),
+            "1".into(),
+            "--iterations".into(),
+            "1".into(),
+            "--timeout-ms".into(),
+            "200".into(),
+        ])
+        .await
+        .unwrap();
+        assert!(err_run.contains("\"total_errors\": 1"));
+
+        assert!(!json_err(serde_json::from_str::<serde_json::Value>("{").unwrap_err()).is_empty());
         assert!(TabloomEngine::new(4).stop().await.is_err());
     }
 }

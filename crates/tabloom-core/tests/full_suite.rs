@@ -1476,6 +1476,32 @@ async fn test_round2_redaction_validation_and_lifecycle_hardening() {
     let utf8_cleaned = redact_urls_in_text(utf8_msg);
     assert!(!utf8_cleaned.contains("Utf8Secret"));
     assert!(utf8_cleaned.contains("“https://***@example.com/path"));
+    // Delimiter inside password before '@' must still redact credentials
+    let delim_msg = "failed via http://alice:p,a;ss@proxy.example:8080/path);";
+    let delim_cleaned = redact_urls_in_text(delim_msg);
+    assert!(!delim_cleaned.contains("p,a;ss"));
+    assert!(delim_cleaned.contains("http://***@proxy.example:8080/path"));
+
+    // ASCII control characters rejected in proxy URLs and CDP endpoint
+    let ctrl_proxy = ProxySelector::from_config(&ProxyPoolConfig {
+        enabled: true,
+        rotation: ProxyRotation::RoundRobin,
+        proxies: vec!["http://alice:pass@127.0.0.1:8080\n/path".into()],
+    });
+    assert!(ctrl_proxy.is_err());
+    let bad_port_proxy = ProxySelector::from_config(&ProxyPoolConfig {
+        enabled: true,
+        rotation: ProxyRotation::RoundRobin,
+        proxies: vec!["http://alice:pass@127.0.0.1:99999".into()],
+    });
+    assert!(bad_port_proxy.is_err());
+
+    let ctrl_cdp = JobProfile {
+        engine_mode: EngineMode::PooledCdp,
+        cdp_endpoint: Some("ws://127.0.0.1:9222\n/devtools".into()),
+        ..Default::default()
+    };
+    assert!(ctrl_cdp.validate().is_err());
 
     // 4. JobProfile::validate rejects out-of-bounds recipe steps & extra_args
     let bad_wait = JobProfile {
